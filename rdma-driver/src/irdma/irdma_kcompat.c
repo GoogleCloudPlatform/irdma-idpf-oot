@@ -3490,8 +3490,13 @@ int irdma_destroy_ah(struct ib_ah *ibah, u32 ah_flags)
 	struct irdma_device *iwdev = to_iwdev(ibah->device);
 	struct irdma_ah *ah = to_iwah(ibah);
 
-	if (!ah->parent_ah)
-		BUG();
+	if (!ah->parent_ah) {
+		irdma_ah_cqp_op(iwdev->rf, &ah->sc_ah, IRDMA_OP_AH_DESTROY,
+				false, NULL, ah);
+		irdma_free_rsrc(iwdev->rf, iwdev->rf->allocated_ahs,
+				ah->sc_ah.ah_info.ah_idx);
+		return 0;
+	}
 
 	if (ah->sleep)
 		irdma_destroy_sleepable_ah_delete(iwdev, ah);
