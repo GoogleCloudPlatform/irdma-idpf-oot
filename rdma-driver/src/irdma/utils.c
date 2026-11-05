@@ -934,7 +934,7 @@ static int irdma_wait_event(struct irdma_pci_f *rf,
 			break;
 
 		if (rf->reset)
-			return -ENODEV;
+			return cqp_request->info.create ? -EBUSY : 0;
 
 		if (cqp_request->info.cqp_cmd_exec_status) {
 			ibdev_dbg(to_ibdev(&rf->sc_dev),
