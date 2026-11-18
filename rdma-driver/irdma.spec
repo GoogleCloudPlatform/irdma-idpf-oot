@@ -30,6 +30,7 @@ BuildRoot: %{_tmppath}/%{name}-%{version}-root
 
 %global debug_package %{nil}
 %global __strip /bin/true
+%{!?_udevrulesdir: %global _udevrulesdir /usr/lib/udev/rules.d}
 %define find() %(for f in %*; do if [ -e $f ]; then echo $f; break; fi; done)
 Requires: kernel, findutils, gawk, bash, dkms
 
@@ -52,16 +53,22 @@ This package contains the Intel(R) Ethernet Connection E800 Series Linux iRDMA D
 # Copy over source code
 mkdir -p %{buildroot}/usr/src/%{name}-%{version}
 cp -r * %{buildroot}/usr/src/%{name}-%{version}
+rm -f %{buildroot}/usr/src/%{name}-%{version}/80-gce-sriov-backup.rules
 
 # Setup depmod.d override
 mkdir -p %{buildroot}/etc/depmod.d/
 echo "override irdma * extra" >> %{buildroot}/etc/depmod.d/irdma.conf
+
+# Setup udev backup rule for BYOS SR-IOV detection
+install -D -m 644 80-gce-sriov-backup.rules %{buildroot}%{_udevrulesdir}/80-gce-sriov-backup.rules
 
 cd %{buildroot}
 
 echo "/usr/src/%{name}-%{version}/*" \
 	>>%{_builddir}/%{name}-%{version}/file.list
 echo "/etc/depmod.d/irdma.conf" \
+	>>%{_builddir}/%{name}-%{version}/file.list
+echo "%{_udevrulesdir}/80-gce-sriov-backup.rules" \
 	>>%{_builddir}/%{name}-%{version}/file.list
 export _ksrc=%{_usrsrc}/kernels/%{kernel_ver}
 cd %{buildroot}

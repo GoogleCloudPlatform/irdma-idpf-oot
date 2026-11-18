@@ -9,11 +9,21 @@ override_dh_auto_build:
 override_dh_auto_install:
 	# Create the DKMS source directory
 	mkdir -p debian/irdma-dkms/usr/src/irdma-2.9.0
-	rsync -av --exclude 'debian' ./ debian/irdma-dkms/usr/src/irdma-2.9.0/
+	rsync -av --exclude 'debian' --exclude '80-gce-sriov-backup.rules' ./ debian/irdma-dkms/usr/src/irdma-2.9.0/
 	
 	# Setup depmod.d override
 	mkdir -p debian/irdma-dkms/etc/depmod.d/
 	echo "override irdma * weak-updates" >> debian/irdma-dkms/etc/depmod.d/irdma.conf
+
+override_dh_installudev:
+	dh_installudev
+	cp 80-gce-sriov-backup.rules debian/irdma-dkms.gce-sriov-backup.udev
+	dh_installudev --name=gce-sriov-backup --priority=80; \
+		status=$$?; rm -f debian/irdma-dkms.gce-sriov-backup.udev; exit $$status
+
+override_dh_clean:
+	rm -f debian/irdma-dkms.gce-sriov-backup.udev
+	dh_clean
 
 override_dh_dkms:
 	dh_dkms -v
