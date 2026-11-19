@@ -3173,7 +3173,6 @@ struct ib_cq *irdma_create_cq(struct ib_device *ibdev,
 			}
 			cqmr_shadow = &iwcq->iwpbl_shadow->cq_mr;
 			info.shadow_area_pa = cqmr_shadow->cq_pbl.addr;
-			cqmr->split = true;
 		} else {
 			info.shadow_area_pa = cqmr->shadow;
 		}
