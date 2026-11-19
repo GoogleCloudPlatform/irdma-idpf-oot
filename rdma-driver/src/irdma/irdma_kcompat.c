@@ -2406,6 +2406,12 @@ void irdma_free_qp_rsrc(struct irdma_qp *iwqp)
 	kfree(iwqp->kqp.sq_wrid_mem);
 	kfree(iwqp->kqp.rq_wrid_mem);
 	kfree(iwqp->sg_list);
+
+	if (iwqp->user_mode && iwqp->iwpbl) {
+		struct irdma_mr *iwmr = iwqp->iwpbl->iwmr;
+
+		refcount_dec(&iwmr->user_ring_refs);
+	}
 }
 
 /**
@@ -2687,6 +2693,12 @@ void irdma_free_qp_rsrc(struct irdma_qp *iwqp)
 	kfree(iwqp->kqp.sq_wrid_mem);
 	kfree(iwqp->kqp.rq_wrid_mem);
 	kfree(iwqp->sg_list);
+
+	if (iwqp->user_mode && iwqp->iwpbl) {
+		struct irdma_mr *iwmr = iwqp->iwpbl->iwmr;
+
+		refcount_dec(&iwmr->user_ring_refs);
+	}
 	kfree(iwqp);
 }
 
@@ -3285,6 +3297,12 @@ cq_kmem_free:
 		iwcq->kmem_shadow.va = NULL;
 	}
 cq_free_rsrc:
+	if (iwcq->user_mode) {
+		if (iwcq->iwpbl)
+			refcount_dec(&iwcq->iwpbl->iwmr->user_ring_refs);
+		if (iwcq->iwpbl_shadow)
+			refcount_dec(&iwcq->iwpbl_shadow->iwmr->user_ring_refs);
+	}
 	irdma_free_rsrc(rf, rf->allocated_cqs, cq_num);
 #if defined(CREATE_CQ_VER_3) || defined(CREATE_CQ_VER_4)
 	return err_code;
