@@ -762,8 +762,7 @@ struct irdma_cqp_request *irdma_alloc_and_get_cqp_request(struct irdma_cqp *cqp,
 		cqp_request = kzalloc(sizeof(*cqp_request), GFP_ATOMIC);
 		if (cqp_request) {
 			cqp_request->dynamic = true;
-			if (wait)
-				init_waitqueue_head(&cqp_request->waitq);
+			init_completion(&cqp_request->comp);
 		}
 	}
 	if (!cqp_request) {
@@ -802,7 +801,7 @@ void irdma_free_cqp_request(struct irdma_cqp *cqp,
 	if (cqp_request->dynamic) {
 		kfree(cqp_request);
 	} else {
-		atomic_set(&cqp_request->request_done, false);
+		reinit_completion(&cqp_request->comp);
 		cqp_request->callback_fcn = NULL;
 		cqp_request->waiting = false;
 		cqp_request->pending = false;
@@ -836,10 +835,7 @@ irdma_free_pending_cqp_request(struct irdma_cqp *cqp,
 			       struct irdma_cqp_request *cqp_request)
 {
 	cqp_request->compl_info.error = true;
-	atomic_set(&cqp_request->request_done, true);
-
-	if (cqp_request->waiting)
-		wake_up(&cqp_request->waitq);
+	complete_all(&cqp_request->comp);
 	wait_event_timeout(cqp->remove_wq,
 			   refcount_read(&cqp_request->refcnt) == 1, 1000);
 	irdma_put_cqp_request(cqp, cqp_request);
@@ -933,9 +929,8 @@ static int irdma_wait_event(struct irdma_pci_f *rf,
 		int wait_time_ms = rf->sc_dev.hw_attrs.max_cqp_compl_wait_time_ms;
 
 		irdma_cqp_ce_handler(rf, &rf->ccq.sc_cq);
-		if (wait_event_timeout(cqp_request->waitq,
-				       atomic_read(&cqp_request->request_done),
-				       msecs_to_jiffies(wait_time_ms)))
+		if (wait_for_completion_timeout(&cqp_request->comp,
+						msecs_to_jiffies(wait_time_ms)))
 			break;
 
 		if (rf->reset)
