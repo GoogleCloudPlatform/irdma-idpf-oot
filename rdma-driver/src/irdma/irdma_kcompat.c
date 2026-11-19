@@ -3548,7 +3548,11 @@ int irdma_dereg_mr(struct ib_mr *ib_mr)
 
 			ucontext = to_ucontext(ibpd->uobject->context);
 #endif
-			irdma_del_memlist(iwmr, ucontext);
+			/* Do not allow the MR to be unpinned if it is still
+			 * backing a user ring.
+			 */
+			if (irdma_del_memlist(iwmr, ucontext))
+				return -EBUSY;
 		}
 		goto done;
 	}

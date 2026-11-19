@@ -159,6 +159,7 @@ struct irdma_mr {
 	u64 level0_pa;
 #endif
 	struct irdma_pbl iwpbl;
+	refcount_t user_ring_refs;
 };
 
 struct irdma_srq {

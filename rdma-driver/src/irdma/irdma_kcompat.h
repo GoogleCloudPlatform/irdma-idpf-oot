@@ -681,7 +681,7 @@ void irdma_copy_user_pgaddrs(struct irdma_mr *iwmr, u64 *pbl,
 			     u32 pbl_len, enum irdma_pble_level level);
 #endif
 
-void irdma_del_memlist(struct irdma_mr *iwmr,
+bool irdma_del_memlist(struct irdma_mr *iwmr,
 		       struct irdma_ucontext *ucontext);
 
 void irdma_unregister_rdma_device(struct ib_device *ibdev);
