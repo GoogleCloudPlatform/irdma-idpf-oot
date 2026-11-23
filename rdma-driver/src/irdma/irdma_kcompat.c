@@ -1834,7 +1834,7 @@ err_ah_create:
 	if (ah->parent_ah) {
 		hash_del(&ah->parent_ah->list);
 		kfree(ah->parent_ah);
-		iwdev->ah_list_cnt--;
+		iwdev->ah_nosleep_list_cnt--;
 	}
 err_unlock:
 	spin_unlock_irqrestore(&iwdev->ah_nosleep_tbl_lock, flags);
@@ -2104,7 +2104,7 @@ err_ah_create:
 	if (ah->parent_ah) {
 		hash_del(&ah->parent_ah->list);
 		kfree(ah->parent_ah);
-		iwdev->ah_list_cnt--;
+		iwdev->ah_nosleep_list_cnt--;
 	}
 err_unlock:
 	spin_unlock_irqrestore(&iwdev->ah_nosleep_tbl_lock, flags);
