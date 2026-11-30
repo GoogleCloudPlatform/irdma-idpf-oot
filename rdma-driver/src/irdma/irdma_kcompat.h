@@ -83,6 +83,11 @@
 #define IB_QP_ATTR_STANDARD_BITS GENMASK(20, 0)
 #endif
 
+/* <net/tcp.h> only defines this since v4.12 */
+#ifndef TCP_MAX_WSCALE
+#define TCP_MAX_WSCALE 14U
+#endif
+
 #if (LINUX_VERSION_CODE < KERNEL_VERSION(6, 16, 0))
 #define timer_container_of(var, callback_timer, timer_fieldname) \
 	container_of(callback_timer, typeof(*var), timer_fieldname)
