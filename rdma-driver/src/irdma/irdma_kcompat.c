@@ -2406,6 +2406,12 @@ void irdma_free_qp_rsrc(struct irdma_qp *iwqp)
 	kfree(iwqp->kqp.sq_wrid_mem);
 	kfree(iwqp->kqp.rq_wrid_mem);
 	kfree(iwqp->sg_list);
+
+	if (iwqp->user_mode && iwqp->iwpbl) {
+		struct irdma_mr *iwmr = iwqp->iwpbl->iwmr;
+
+		refcount_dec(&iwmr->user_ring_refs);
+	}
 }
 
 /**
@@ -2687,6 +2693,12 @@ void irdma_free_qp_rsrc(struct irdma_qp *iwqp)
 	kfree(iwqp->kqp.sq_wrid_mem);
 	kfree(iwqp->kqp.rq_wrid_mem);
 	kfree(iwqp->sg_list);
+
+	if (iwqp->user_mode && iwqp->iwpbl) {
+		struct irdma_mr *iwmr = iwqp->iwpbl->iwmr;
+
+		refcount_dec(&iwmr->user_ring_refs);
+	}
 	kfree(iwqp);
 }
 
@@ -3103,6 +3115,8 @@ struct ib_cq *irdma_create_cq(struct ib_device *ibdev,
 	ukinfo->cq_size = max_t(int, entries, 4);
 	ukinfo->cq_id = cq_num;
 	iwcq->cq_num = cq_num;
+	iwcq->iwpbl = NULL;
+	iwcq->iwpbl_shadow = NULL;
 	cqe_64byte_ena = (dev->hw_attrs.uk_attrs.feature_flags & IRDMA_FEATURE_64_BYTE_CQE) ? true : false;
 	cqe_size = cqe_64byte_ena ? 64 : 32;
 	ukinfo->avoid_mem_cflct = cqe_64byte_ena;
@@ -3125,8 +3139,6 @@ struct ib_cq *irdma_create_cq(struct ib_device *ibdev,
 		struct irdma_ucontext *ucontext;
 		struct irdma_create_cq_req req = {};
 		struct irdma_cq_mr *cqmr;
-		struct irdma_pbl *iwpbl;
-		struct irdma_pbl *iwpbl_shadow;
 		struct irdma_cq_mr *cqmr_shadow;
 
 		iwcq->user_mode = true;
@@ -3139,33 +3151,32 @@ struct ib_cq *irdma_create_cq(struct ib_device *ibdev,
 		}
 
 		spin_lock_irqsave(&ucontext->cq_reg_mem_list_lock, flags);
-		iwpbl = irdma_get_pbl((unsigned long)req.user_cq_buf,
-				      &ucontext->cq_reg_mem_list);
+		iwcq->iwpbl = irdma_get_pbl((unsigned long)req.user_cq_buf,
+					    &ucontext->cq_reg_mem_list);
 		spin_unlock_irqrestore(&ucontext->cq_reg_mem_list_lock, flags);
-		if (!iwpbl) {
+		if (!iwcq->iwpbl) {
 			err_code = -EPROTO;
 			goto cq_free_rsrc;
 		}
-		cqmr = &iwpbl->cq_mr;
+		cqmr = &iwcq->iwpbl->cq_mr;
 
 		if (rf->sc_dev.hw_attrs.uk_attrs.feature_flags &
 		    IRDMA_FEATURE_CQ_RESIZE && !ucontext->legacy_mode) {
 			spin_lock_irqsave(&ucontext->cq_reg_mem_list_lock, flags);
-			iwpbl_shadow = irdma_get_pbl((unsigned long)req.user_shadow_area,
-						     &ucontext->cq_reg_mem_list);
+			iwcq->iwpbl_shadow = irdma_get_pbl((unsigned long)req.user_shadow_area,
+							   &ucontext->cq_reg_mem_list);
 			spin_unlock_irqrestore(&ucontext->cq_reg_mem_list_lock, flags);
 
-			if (!iwpbl_shadow) {
+			if (!iwcq->iwpbl_shadow) {
 				err_code = -EPROTO;
 				goto cq_free_rsrc;
 			}
-			cqmr_shadow = &iwpbl_shadow->cq_mr;
+			cqmr_shadow = &iwcq->iwpbl_shadow->cq_mr;
 			info.shadow_area_pa = cqmr_shadow->cq_pbl.addr;
-			cqmr->split = true;
 		} else {
 			info.shadow_area_pa = cqmr->shadow;
 		}
-		if (iwpbl->pbl_allocated) {
+		if (iwcq->iwpbl->pbl_allocated) {
 			info.virtual_map = true;
 			info.pbl_chunk_size = 1;
 			info.first_pm_pbl_idx = cqmr->cq_pbl.idx;
@@ -3285,6 +3296,12 @@ cq_kmem_free:
 		iwcq->kmem_shadow.va = NULL;
 	}
 cq_free_rsrc:
+	if (iwcq->user_mode) {
+		if (iwcq->iwpbl)
+			refcount_dec(&iwcq->iwpbl->iwmr->user_ring_refs);
+		if (iwcq->iwpbl_shadow)
+			refcount_dec(&iwcq->iwpbl_shadow->iwmr->user_ring_refs);
+	}
 	irdma_free_rsrc(rf, rf->allocated_cqs, cq_num);
 #if defined(CREATE_CQ_VER_3) || defined(CREATE_CQ_VER_4)
 	return err_code;
@@ -3548,7 +3565,11 @@ int irdma_dereg_mr(struct ib_mr *ib_mr)
 
 			ucontext = to_ucontext(ibpd->uobject->context);
 #endif
-			irdma_del_memlist(iwmr, ucontext);
+			/* Do not allow the MR to be unpinned if it is still
+			 * backing a user ring.
+			 */
+			if (irdma_del_memlist(iwmr, ucontext))
+				return -EBUSY;
 		}
 		goto done;
 	}
@@ -3726,6 +3747,9 @@ int irdma_rereg_user_mr(struct ib_mr *ib_mr, int flags, u64 start, u64 len,
 	if (flags & ~(IB_MR_REREG_TRANS | IB_MR_REREG_PD | IB_MR_REREG_ACCESS))
 		return -EOPNOTSUPP;
 
+	if (iwmr->type != IRDMA_MEMREG_TYPE_MEM)
+		return -EINVAL;
+
 	ret = irdma_hwdereg_mr(ib_mr);
 	if (ret)
 		return ret;
@@ -3794,6 +3818,9 @@ struct ib_mr *irdma_rereg_user_mr(struct ib_mr *ib_mr, int flags, u64 start,
 
 	if (flags & ~(IB_MR_REREG_TRANS | IB_MR_REREG_PD | IB_MR_REREG_ACCESS))
 		return ERR_PTR(-EOPNOTSUPP);
+
+	if (iwmr->type != IRDMA_MEMREG_TYPE_MEM)
+		return ERR_PTR(-EINVAL);
 
 	ret = irdma_hwdereg_mr(ib_mr);
 	if (ret)
