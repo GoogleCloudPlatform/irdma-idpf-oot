@@ -1422,6 +1422,21 @@ int irdma_vchnl_req_get_multi_qs(struct irdma_sc_dev *dev)
 	if (ret)
 		return ret;
 
+	/*
+	 * Validate all entries before updating dev->qos[] to avoid leaving
+	 * partially updated QoS state on error.
+	 */
+	for (i = 0; i < IRDMA_MAX_USER_PRIORITY; i++) {
+		u8 qs_cnt = resp_multi_qs.qs_entry[i].qs_cnt;
+
+		if (!qs_cnt || qs_cnt > IRDMA_MAX_QSETS) {
+			dev_err(dev->hw->device,
+				"VIRT: invalid qs_cnt %u for UP %d\n",
+				qs_cnt, i);
+			return -EBADMSG;
+		}
+	}
+
 	dev->qos_dist_mode = resp_multi_qs.dist_mode;
 	for (i = 0;  i < IRDMA_MAX_USER_PRIORITY; i++) {
 		entry = &resp_multi_qs.qs_entry[i];

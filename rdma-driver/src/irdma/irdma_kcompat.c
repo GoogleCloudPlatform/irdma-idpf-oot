@@ -1006,7 +1006,7 @@ static int irdma_create_ah_wait(struct irdma_pci_f *rf,
 		 *       We are in an atomic context here, so we might as well check in
 		 *       a tight loop.
 		 */
-		while (!atomic_read(&cqp_request->request_done)) {
+		while (!try_wait_for_completion(&cqp_request->comp)) {
 			u64 tmp;
 			u64 curr_jiffies;
 
