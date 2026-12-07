@@ -49,10 +49,15 @@ SKIP_IDPF="auto"
 USE_INTREE_IDPF="false"
 DOCA_COMPAT="auto"
 PIN_VERSION=""
+PIN_DRIVER_VERSION=""
+PIN_RDMACORE_VERSION=""
 DRY_RUN="false"
 REBOOT_REQUIRED="false"
+APT_AR_KEYRING="/usr/share/keyrings/hpn-toolkit-ar.gpg"
+CLEANUP_PATHS=()
 
 OS_SUFFIX=""
+OS_MAJOR=""
 PKG_MANAGER=""
 SUPPORTED_ARCHES=""
 CRB_REPO=""
@@ -112,14 +117,28 @@ escape_ere() {
   printf '%s' "$1" | sed 's/[][\\.^$*+?(){}|]/\\&/g'
 }
 
+cleanup_temp_paths() {
+  local path=""
+  for path in "${CLEANUP_PATHS[@]+"${CLEANUP_PATHS[@]}"}"; do
+    if [[ -n "${path}" && -e "${path}" ]]; then
+      rm -rf -- "${path}"
+    fi
+  done
+}
+
+register_cleanup_path() {
+  CLEANUP_PATHS+=("$1")
+  trap cleanup_temp_paths EXIT
+}
+
 usage() {
   cat <<'EOF'
 Usage: sudo ./setup_hpntoolkit.sh [OPTIONS]
 
 Configures Google Cloud Artifact Registry (APT/YUM) repository access for
-HPN Toolkit in project 'hpn-toolkit-prod' (location: 'us') based on
-the VM's Linux distribution and architecture, and by default installs/updates
-HPN Toolkit packages (prompting for a reboot if idpf-dkms is installed, or
+HPN Toolkit in project 'hpn-toolkit-prod' (location: 'us') based on the VM's
+Linux distribution and architecture, and by default installs/updates HPN
+Toolkit packages (prompting for a reboot if idpf-dkms is installed, or
 reloading irdma live when idpf is skipped). Pass --repo-only (or --no-install)
 to only configure repository access and refresh metadata.
 
@@ -141,7 +160,12 @@ Options:
                              libibverbs and install ibverbs-providers-irdma-doca
                              (auto-detected via libibverbs version or DOCA pkgs).
   --no-doca-compat           Disable DOCA coexistence mode.
-  --version <ver>            Pin package version (exact or prefix, e.g. 64.0-1).
+  --driver-version <ver>     Pin idpf/irdma kernel driver version (exact or
+                             prefix, e.g. 2.10.0-1).
+  --rdmacore-version <ver>   Pin rdma-core / DOCA provider version (exact or
+                             prefix, e.g. 64.0-1).
+  --version <ver>            Pin package version when --components selects only
+                             kernel drivers or only rdmacore (exact or prefix).
   --dry-run                  Print planned actions without modifying the system.
   -h, --help                 Show this help message and exit.
 
@@ -155,7 +179,10 @@ Examples:
   # 3. Install with explicit DOCA-OFED coexistence mode on GPU VMs
   sudo ./setup_hpntoolkit.sh --install --doca-compat
 
-  # 4. Preview dry-run for a specific distro
+  # 4. Pin kernel drivers and rdma-core independently
+  sudo ./setup_hpntoolkit.sh --driver-version=2.10.0-1 --rdmacore-version=64.0-1
+
+  # 5. Preview dry-run for a specific distro
   ./setup_hpntoolkit.sh --distro=ubuntu-2404 --dry-run
 EOF
 }
@@ -168,7 +195,7 @@ parse_args() {
   while [[ $# -gt 0 ]]; do
     local arg="$1"
     case "${arg}" in
-      --distro|--arch|--os-release|--components|--version)
+      --distro|--arch|--os-release|--components|--version|--driver-version|--rdmacore-version)
         if [[ $# -lt 2 || -z "$2" || "$2" == -* ]]; then
           log_error "Missing value for ${arg}"
           exit 1
@@ -179,10 +206,12 @@ parse_args() {
           --os-release) OS_RELEASE_PATH="$2" ;;
           --components) COMPONENTS_CSV="$2" ;;
           --version) PIN_VERSION="$2" ;;
+          --driver-version) PIN_DRIVER_VERSION="$2" ;;
+          --rdmacore-version) PIN_RDMACORE_VERSION="$2" ;;
         esac
         shift 2
         ;;
-      --distro=*|--arch=*|--os-release=*|--components=*|--version=*)
+      --distro=*|--arch=*|--os-release=*|--components=*|--version=*|--driver-version=*|--rdmacore-version=*)
         local opt="${arg%%=*}"
         local val="${arg#*=}"
         if [[ -z "${val}" ]]; then
@@ -195,6 +224,8 @@ parse_args() {
           --os-release) OS_RELEASE_PATH="${val}" ;;
           --components) COMPONENTS_CSV="${val}" ;;
           --version) PIN_VERSION="${val}" ;;
+          --driver-version) PIN_DRIVER_VERSION="${val}" ;;
+          --rdmacore-version) PIN_RDMACORE_VERSION="${val}" ;;
         esac
         shift
         ;;
@@ -271,10 +302,11 @@ lookup_distro_table() {
   local target_suffix="$1"
   local row=""
   for row in "${DISTRO_TABLE[@]}"; do
-    local s_suf="" _s_fam="" _s_maj="" s_pkg="" s_arch="" s_crb="" s_irdma="" s_eol=""
-    IFS='|' read -r s_suf _s_fam _s_maj s_pkg s_arch s_crb s_irdma s_eol <<< "${row}"
+    local s_suf="" _s_fam="" s_maj="" s_pkg="" s_arch="" s_crb="" s_irdma="" s_eol=""
+    IFS='|' read -r s_suf _s_fam s_maj s_pkg s_arch s_crb s_irdma s_eol <<< "${row}"
     if [[ "${s_suf}" == "${target_suffix}" ]]; then
       OS_SUFFIX="${s_suf}"
+      OS_MAJOR="${s_maj}"
       PKG_MANAGER="${s_pkg}"
       SUPPORTED_ARCHES="${s_arch}"
       CRB_REPO="${s_crb}"
@@ -409,8 +441,9 @@ detect_doca_environment() {
 }
 
 resolve_doca_provider_version() {
-  if [[ -n "${PIN_VERSION}" ]]; then
-    printf '%s' "${PIN_VERSION}"
+  local explicit_pin="${PIN_RDMACORE_VERSION:-${PIN_VERSION}}"
+  if [[ -n "${explicit_pin}" ]]; then
+    printf '%s' "${explicit_pin}"
     return 0
   fi
   if [[ "${DRY_RUN}" == "true" ]]; then
@@ -425,9 +458,96 @@ resolve_doca_provider_version() {
     2607*|26.07*) printf '64.0-1' ;;
     "") ;;
     *)
-      log_warn "Unrecognized DOCA libibverbs version '${ibv_ver}'; falling back to latest ibverbs-providers-irdma-doca (use --version to pin explicitly)."
+      log_warn "Unrecognized DOCA libibverbs version '${ibv_ver}'; falling back to latest ibverbs-providers-irdma-doca (use --rdmacore-version to pin explicitly)."
       ;;
   esac
+}
+
+validate_version_pins() {
+  if [[ -n "${PIN_VERSION}" && ( -n "${PIN_DRIVER_VERSION}" || -n "${PIN_RDMACORE_VERSION}" ) ]]; then
+    log_error "--version cannot be combined with --driver-version or --rdmacore-version."
+    exit 1
+  fi
+  if [[ -z "${PIN_VERSION}" ]]; then
+    return 0
+  fi
+
+  local has_drv="false"
+  local has_rdma="false"
+  if (has_component "idpf" && [[ "${SKIP_IDPF}" != "true" ]]) || has_component "irdma"; then
+    has_drv="true"
+  fi
+  if has_component "rdmacore"; then
+    has_rdma="true"
+  fi
+
+  if [[ "${has_drv}" == "true" && "${has_rdma}" == "true" ]]; then
+    log_error "--version cannot be used when installing both kernel drivers (idpf/irdma) and rdmacore because they use different version schemes. Use --driver-version and/or --rdmacore-version, or restrict --components."
+    exit 1
+  elif [[ "${has_drv}" == "true" ]]; then
+    PIN_DRIVER_VERSION="${PIN_VERSION}"
+  elif [[ "${has_rdma}" == "true" ]]; then
+    PIN_RDMACORE_VERSION="${PIN_VERSION}"
+  fi
+}
+
+resolve_crb_repo() {
+  if [[ "${PKG_MANAGER}" != "yum" || "${DRY_RUN}" == "true" ]]; then
+    return 0
+  fi
+  if [[ -z "${CRB_REPO}" || "${CRB_REPO}" == "-" ]]; then
+    return 0
+  fi
+  if ! command -v dnf >/dev/null 2>&1; then
+    return 0
+  fi
+
+  local repo_ids=""
+  repo_ids=$(dnf repolist --all -q 2>/dev/null | \
+    awk 'NR == 1 && $1 == "repo" && $2 == "id" { next } NF > 0 { print $1 }' || true)
+  if [[ -z "${repo_ids}" ]]; then
+    return 0
+  fi
+
+  if printf '%s\n' "${repo_ids}" | grep -qxF -- "${CRB_REPO}"; then
+    return 0
+  fi
+
+  local cand=""
+  local exact_candidates=(
+    "codeready-builder-for-rhel-${OS_MAJOR}-${CPU_ARCH}-rpms"
+    "codeready-builder-for-rhel-${OS_MAJOR}-${CPU_ARCH}-rhui-rpms"
+    "crb"
+    "CRB"
+    "powertools"
+    "PowerTools"
+  )
+  for cand in "${exact_candidates[@]}"; do
+    if printf '%s\n' "${repo_ids}" | grep -qxF -- "${cand}"; then
+      log_info "Using CRB/CodeReady repository '${cand}' (default '${CRB_REPO}' not present)."
+      CRB_REPO="${cand}"
+      return 0
+    fi
+  done
+
+  local matched=""
+  matched=$(printf '%s\n' "${repo_ids}" | \
+    grep -iE 'codeready-builder' | \
+    grep -ivE '(debug|source)' | \
+    grep -F -- "${CPU_ARCH}" | head -n 1 || true)
+  if [[ -z "${matched}" ]]; then
+    matched=$(printf '%s\n' "${repo_ids}" | \
+      grep -iE 'codeready-builder' | \
+      grep -ivE '(debug|source)' | head -n 1 || true)
+  fi
+  if [[ -n "${matched}" ]]; then
+    log_info "Using CRB/CodeReady repository '${matched}' (default '${CRB_REPO}' not present)."
+    CRB_REPO="${matched}"
+    return 0
+  fi
+
+  log_warn "Could not find CRB/PowerTools/CodeReady Builder repository (expected '${CRB_REPO}'); continuing without --enablerepo for CRB."
+  CRB_REPO=""
 }
 
 resolve_environment() {
@@ -454,6 +574,9 @@ resolve_environment() {
       DOCA_COMPAT="false"
     fi
   fi
+
+  validate_version_pins
+  resolve_crb_repo
 
   log_info "Detected environment: distro=${OS_SUFFIX}, arch=${CPU_ARCH}, pkg_manager=${PKG_MANAGER}"
   log_info "Artifact Registry target: project=${AR_PROJECT}, location=${AR_LOCATION}, repo=${AR_REPO}"
@@ -534,9 +657,106 @@ EOF
   write_file "/etc/apt/sources.list" "${archive_sources}"
 }
 
+dearmor_pgp_key() {
+  local armored_file="$1"
+  local output_file="$2"
+  if command -v gpg >/dev/null 2>&1; then
+    gpg --batch --yes --dearmor -o "${output_file}" "${armored_file}"
+    return $?
+  fi
+  # Fallback when gnupg is absent (e.g. minimal Debian images): decode each
+  # RFC 4880 ASCII-armored block separately so multi-key bundles work too.
+  : > "${output_file}"
+  local in_block="false"
+  local in_body="false"
+  local b64_buf=""
+  local decoded_blocks=0
+  local line=""
+  while IFS= read -r line || [[ -n "${line}" ]]; do
+    line="${line%$'\r'}"
+    case "${line}" in
+      "-----BEGIN PGP PUBLIC KEY BLOCK-----"*)
+        in_block="true"
+        in_body="false"
+        b64_buf=""
+        ;;
+      "-----END PGP PUBLIC KEY BLOCK-----"*)
+        if [[ "${in_block}" == "true" && -n "${b64_buf}" ]]; then
+          printf '%s\n' "${b64_buf}" | base64 -d >> "${output_file}"
+          decoded_blocks=$((decoded_blocks + 1))
+        fi
+        in_block="false"
+        in_body="false"
+        b64_buf=""
+        ;;
+      *)
+        if [[ "${in_block}" == "true" ]]; then
+          if [[ "${in_body}" == "false" ]]; then
+            if [[ -z "${line//[[:space:]]/}" ]]; then
+              in_body="true"
+            fi
+          elif [[ "${line}" == =* ]]; then
+            in_body="false"
+          else
+            b64_buf+="${line//[[:space:]]/}"
+          fi
+        fi
+        ;;
+    esac
+  done < "${armored_file}"
+  if (( decoded_blocks == 0 )); then
+    log_error "Failed to extract PGP public key payload from ${armored_file}."
+    return 1
+  fi
+}
+
+install_apt_ar_keyring() {
+  local key_url="https://${AR_LOCATION}-apt.pkg.dev/doc/repo-signing-key.gpg"
+  if [[ "${DRY_RUN}" == "true" ]]; then
+    printf '[DRY-RUN] Fetch Artifact Registry GPG key from %s and install to %s\n' \
+      "${key_url}" "${APT_AR_KEYRING}"
+    return 0
+  fi
+
+  local tmp_dir=""
+  tmp_dir=$(mktemp -d /tmp/gofed_ar_key.XXXXXX)
+  register_cleanup_path "${tmp_dir}"
+
+  local armored_key="${tmp_dir}/repo-signing-key.asc"
+  local dearmored_key="${tmp_dir}/repo-signing-key.gpg"
+
+  if command -v curl >/dev/null 2>&1; then
+    run_cmd curl -fsSL "${key_url}" -o "${armored_key}"
+  elif command -v wget >/dev/null 2>&1; then
+    run_cmd wget -qO "${armored_key}" "${key_url}"
+  else
+    log_error "Neither curl nor wget is installed; cannot download Artifact Registry GPG key from ${key_url}."
+    return 1
+  fi
+
+  if ! grep -q "^-----BEGIN PGP PUBLIC KEY BLOCK-----" "${armored_key}"; then
+    log_error "Downloaded key from ${key_url} is not a valid ASCII-armored PGP public key."
+    return 1
+  fi
+
+  dearmor_pgp_key "${armored_key}" "${dearmored_key}"
+  if [[ ! -s "${dearmored_key}" ]]; then
+    log_error "Dearmored Artifact Registry GPG keyring is empty."
+    return 1
+  fi
+
+  local keyring_dir=""
+  keyring_dir=$(dirname "${APT_AR_KEYRING}")
+  mkdir -p "${keyring_dir}"
+  install -m 0644 "${dearmored_key}" "${APT_AR_KEYRING}"
+  rm -rf -- "${tmp_dir}"
+  log_info "Installed Artifact Registry GPG keyring to ${APT_AR_KEYRING}"
+}
+
 configure_repositories() {
   if [[ "${PKG_MANAGER}" == "apt" ]]; then
     wait_for_apt_lock
+    install_apt_ar_keyring
     write_file "/etc/apt/apt.conf.d/99gofed-retries" "$(cat <<'EOF'
 Acquire::Retries "3";
 Acquire::http::Timeout "30";
@@ -544,7 +764,7 @@ Acquire::https::Timeout "30";
 EOF
 )"
     write_file "/etc/apt/sources.list.d/gofed-${AR_REPO}.list" \
-      "deb [trusted=yes] https://${AR_LOCATION}-apt.pkg.dev/projects/${AR_PROJECT} ${AR_REPO} main"
+      "deb [signed-by=${APT_AR_KEYRING}] https://${AR_LOCATION}-apt.pkg.dev/projects/${AR_PROJECT} ${AR_REPO} main"
     run_cmd env NEEDRESTART_MODE=l DEBIAN_FRONTEND=noninteractive apt-get update \
       -o "Dir::Etc::sourcelist=sources.list.d/gofed-${AR_REPO}.list" \
       -o "Dir::Etc::sourceparts=-" \
@@ -559,8 +779,9 @@ EOF
 name=HPN Toolkit Artifact Registry (${AR_REPO})
 baseurl=https://${AR_LOCATION}-yum.pkg.dev/projects/${AR_PROJECT}/${AR_REPO}
 enabled=1
-repo_gpgcheck=0
+repo_gpgcheck=1
 gpgcheck=0
+gpgkey=https://${AR_LOCATION}-yum.pkg.dev/doc/repo-signing-key.gpg
 priority=1
 metadata_expire=0
 EOF
@@ -587,7 +808,7 @@ select_newest_deb_version() {
 
 resolve_apt_package_target() {
   local pkg="$1"
-  local ver_prefix="${2:-${PIN_VERSION}}"
+  local ver_prefix="${2-${PIN_VERSION}}"
   if [[ "${DRY_RUN}" == "true" ]]; then
     printf '%s' "${pkg}${ver_prefix:+=${ver_prefix}}"
     return 0
@@ -621,7 +842,7 @@ resolve_apt_package_target() {
 resolve_yum_package_target() {
   local pkg="$1"
   local arches="${2:-${CPU_ARCH},noarch}"
-  local ver_prefix="${3:-${PIN_VERSION}}"
+  local ver_prefix="${3-${PIN_VERSION}}"
   if [[ "${DRY_RUN}" == "true" ]]; then
     printf '%s' "${pkg}${ver_prefix:+-${ver_prefix}}"
     return 0
@@ -682,6 +903,225 @@ resolve_yum_package_target() {
   printf '%s' "${nevra}"
 }
 
+rpm_query_installed_evr() {
+  local pkg_name="$1"
+  local pkg_arch="${2:-}"
+  local raw=""
+  if [[ -n "${pkg_arch}" ]] && raw=$(rpm -q --queryformat '%{EPOCH}|%{VERSION}-%{RELEASE}\n' "${pkg_name}.${pkg_arch}" 2>/dev/null); then
+    :
+  elif raw=$(rpm -q --queryformat '%{EPOCH}|%{VERSION}-%{RELEASE}\n' "${pkg_name}" 2>/dev/null); then
+    :
+  else
+    return 1
+  fi
+  local first_line="${raw%%$'\n'*}"
+  local ep="${first_line%%|*}"
+  local vr="${first_line#*|}"
+  if [[ -z "${ep}" || "${ep}" == "(none)" ]]; then
+    ep="0"
+  fi
+  printf '%s:%s' "${ep}" "${vr}"
+}
+
+# Returns 0 if evr1 > evr2 (RPM version ordering), 1 otherwise.
+rpm_evr_gt() {
+  local evr1="$1"
+  local evr2="$2"
+  [[ "${evr1}" != "${evr2}" ]] || return 1
+
+  local ep1="${evr1%%:*}"
+  local vr1="${evr1#*:}"
+  local ep2="${evr2%%:*}"
+  local vr2="${evr2#*:}"
+  if [[ "${ep1}" =~ ^[0-9]+$ && "${ep2}" =~ ^[0-9]+$ ]]; then
+    if (( ep1 > ep2 )); then
+      return 0
+    elif (( ep1 < ep2 )); then
+      return 1
+    fi
+  fi
+
+  if command -v rpmdev-vercmp >/dev/null 2>&1; then
+    local rc=0
+    rpmdev-vercmp "${evr1}" "${evr2}" >/dev/null 2>&1 || rc=$?
+    [[ "${rc}" -eq 11 ]]
+    return
+  fi
+
+  if command -v python3 >/dev/null 2>&1; then
+    local py_cmp=""
+    py_cmp=$(cd / && python3 -I - "${ep1}" "${vr1}" "${ep2}" "${vr2}" 2>/dev/null <<'PY' || true
+import sys
+try:
+  import rpm
+except ImportError:
+  sys.exit(2)
+ep1, vr1, ep2, vr2 = sys.argv[1:5]
+v1, _, r1 = vr1.partition("-")
+v2, _, r2 = vr2.partition("-")
+print(rpm.labelCompare((ep1, v1, r1), (ep2, v2, r2)))
+PY
+)
+    if [[ "${py_cmp}" == "1" ]]; then
+      return 0
+    elif [[ "${py_cmp}" == "0" || "${py_cmp}" == "-1" ]]; then
+      return 1
+    fi
+  fi
+
+  local v1="${vr1%%-*}"
+  local r1="${vr1#*-}"
+  local v2="${vr2%%-*}"
+  local r2="${vr2#*-}"
+  if [[ "${v1}" != "${v2}" ]]; then
+    [[ "$(printf '%s\n%s\n' "${v1}" "${v2}" | sort -V | tail -n 1)" == "${v1}" ]]
+    return
+  fi
+  [[ "$(printf '%s\n%s\n' "${r1}" "${r2}" | sort -V | tail -n 1)" == "${r1}" ]]
+}
+
+# Usage: dnf_install_exact_targets <dnf_flags...> --targets <nevras...> [--extras <pkgs...>]
+dnf_install_exact_targets() {
+  local dnf_flags=()
+  local exact_targets=()
+  local extra_pkgs=()
+  local section="flags"
+  local arg=""
+  for arg in "$@"; do
+    case "${arg}" in
+      --targets) section="targets" ;;
+      --extras) section="extras" ;;
+      *)
+        case "${section}" in
+          flags) dnf_flags+=("${arg}") ;;
+          targets) exact_targets+=("${arg}") ;;
+          extras) extra_pkgs+=("${arg}") ;;
+        esac
+        ;;
+    esac
+  done
+
+  if [[ ${#exact_targets[@]} -eq 0 && ${#extra_pkgs[@]} -eq 0 ]]; then
+    return 0
+  fi
+
+  if [[ "${DRY_RUN}" == "true" ]]; then
+    run_cmd dnf -y "${dnf_flags[@]+"${dnf_flags[@]}"}" install \
+      "${exact_targets[@]+"${exact_targets[@]}"}" \
+      "${extra_pkgs[@]+"${extra_pkgs[@]}"}"
+    return 0
+  fi
+
+  local downgrade_targets=()
+  local install_targets=()
+  local nevra=""
+  for nevra in "${exact_targets[@]+"${exact_targets[@]}"}"; do
+    if [[ "${nevra}" != *:* ]]; then
+      install_targets+=("${nevra}")
+      continue
+    fi
+    local before_colon="${nevra%%:*}"
+    local after_colon="${nevra#*:}"
+    local pkg_name="${before_colon%-*}"
+    local pkg_epoch="${before_colon##*-}"
+    local pkg_vr="${after_colon%.*}"
+    local pkg_arch="${after_colon##*.}"
+    local target_evr="${pkg_epoch}:${pkg_vr}"
+
+    local installed_evr=""
+    if installed_evr=$(rpm_query_installed_evr "${pkg_name}" "${pkg_arch}"); then
+      if [[ "${installed_evr}" == "${target_evr}" ]]; then
+        continue
+      elif rpm_evr_gt "${installed_evr}" "${target_evr}"; then
+        downgrade_targets+=("${nevra}")
+      else
+        install_targets+=("${nevra}")
+      fi
+    else
+      install_targets+=("${nevra}")
+    fi
+  done
+
+  if [[ ${#downgrade_targets[@]} -eq 0 ]]; then
+    if [[ ${#install_targets[@]} -gt 0 || ${#extra_pkgs[@]} -gt 0 ]]; then
+      run_cmd dnf -y "${dnf_flags[@]+"${dnf_flags[@]}"}" install \
+        "${install_targets[@]+"${install_targets[@]}"}" \
+        "${extra_pkgs[@]+"${extra_pkgs[@]}"}"
+    else
+      log_info "All target RPM packages are already installed at the exact requested versions."
+    fi
+  else
+    log_info "Downgrading installed RPM package(s) to target versions: ${downgrade_targets[*]}"
+    run_cmd dnf -y "${dnf_flags[@]+"${dnf_flags[@]}"}" downgrade --allowerasing \
+      "${downgrade_targets[@]}"
+    if [[ ${#install_targets[@]} -gt 0 || ${#extra_pkgs[@]} -gt 0 ]]; then
+      run_cmd dnf -y "${dnf_flags[@]+"${dnf_flags[@]}"}" install --allowerasing \
+        "${install_targets[@]+"${install_targets[@]}"}" \
+        "${extra_pkgs[@]+"${extra_pkgs[@]}"}"
+    fi
+  fi
+
+  local verify_failed="false"
+  for nevra in "${exact_targets[@]+"${exact_targets[@]}"}"; do
+    [[ "${nevra}" == *:* ]] || continue
+    local before_colon="${nevra%%:*}"
+    local after_colon="${nevra#*:}"
+    local pkg_name="${before_colon%-*}"
+    local pkg_epoch="${before_colon##*-}"
+    local pkg_vr="${after_colon%.*}"
+    local pkg_arch="${after_colon##*.}"
+    local target_evr="${pkg_epoch}:${pkg_vr}"
+
+    local actual_evr=""
+    actual_evr=$(rpm_query_installed_evr "${pkg_name}" "${pkg_arch}" || true)
+    if [[ "${actual_evr}" != "${target_evr}" ]]; then
+      log_error "Expected RPM '${pkg_name}' at version '${target_evr}', but found '${actual_evr:-not installed}'."
+      verify_failed="true"
+    fi
+  done
+  if [[ "${verify_failed}" == "true" ]]; then
+    return 1
+  fi
+}
+
+verify_dkms_modules() {
+  if [[ $# -eq 0 ]]; then
+    return 0
+  fi
+  local kver
+  kver=$(uname -r)
+  if [[ "${DRY_RUN}" == "true" ]]; then
+    printf '[DRY-RUN] Verify DKMS modules installed for kernel %s: %s\n' "${kver}" "$*"
+    return 0
+  fi
+
+  local status_out=""
+  status_out=$(dkms status -k "${kver}" 2>/dev/null || true)
+  local kver_re=""
+  kver_re=$(escape_ere "${kver}")
+
+  local missing=()
+  local mod=""
+  for mod in "$@"; do
+    if ! printf '%s\n' "${status_out}" | grep -qE "^${mod}(-dkms)?[,/].*,[[:space:]]*${kver_re}(,[^:]*)?:[[:space:]]*installed([[:space:]]|$)"; then
+      missing+=("${mod}")
+    fi
+  done
+
+  if [[ ${#missing[@]} -gt 0 ]]; then
+    log_error "DKMS failed to build/install required module(s) for kernel ${kver}: ${missing[*]}"
+    if [[ -n "${status_out}" ]]; then
+      log_error "Current 'dkms status -k ${kver}' output:"
+      printf '%s\n' "${status_out}" >&2
+    fi
+    for mod in "${missing[@]}"; do
+      log_error "Check DKMS build logs under /var/lib/dkms/${mod}*/ (e.g., build/make.log)."
+    done
+    return 1
+  fi
+  log_info "Verified DKMS modules installed for kernel ${kver}: $*"
+}
+
 install_driver_prereqs() {
   local kver
   kver=$(uname -r)
@@ -702,7 +1142,11 @@ install_driver_prereqs() {
       "kernel-devel-${kver}" "kernel-headers-${kver}" "kernel-modules-extra-${kver}" || \
       run_cmd dnf install -y --disableexcludes=all "kernel-devel-${kver}"
     run_cmd dnf install -y --disableexcludes=all "kernel-devel-matched-${kver}" || true
-    run_cmd dnf --enablerepo="${CRB_REPO}" install -y --disableexcludes=all \
+    local crb_args=()
+    if [[ -n "${CRB_REPO}" && "${CRB_REPO}" != "-" ]]; then
+      crb_args+=("--enablerepo=${CRB_REPO}")
+    fi
+    run_cmd dnf "${crb_args[@]+"${crb_args[@]}"}" install -y --disableexcludes=all \
       --disablerepo="ciq-sigcloud-next*" unifdef
   fi
 }
@@ -726,12 +1170,12 @@ install_kernel_drivers() {
     local apt_targets=()
     if [[ "${install_idpf}" == "true" ]]; then
       local idpf_target
-      idpf_target=$(resolve_apt_package_target "idpf-dkms")
+      idpf_target=$(resolve_apt_package_target "idpf-dkms" "${PIN_DRIVER_VERSION}")
       apt_targets+=("${idpf_target}")
     fi
     if [[ "${install_irdma}" == "true" ]]; then
       local irdma_target
-      irdma_target=$(resolve_apt_package_target "${IRDMA_PKG}")
+      irdma_target=$(resolve_apt_package_target "${IRDMA_PKG}" "${PIN_DRIVER_VERSION}")
       apt_targets+=("${irdma_target}")
     fi
     run_cmd env NEEDRESTART_MODE=l DEBIAN_FRONTEND=noninteractive apt-get install -y \
@@ -744,12 +1188,12 @@ install_kernel_drivers() {
     local yum_targets=()
     if [[ "${install_idpf}" == "true" ]]; then
       local idpf_target
-      idpf_target=$(resolve_yum_package_target "idpf-dkms" "${drv_arches}")
+      idpf_target=$(resolve_yum_package_target "idpf-dkms" "${drv_arches}" "${PIN_DRIVER_VERSION}")
       yum_targets+=("${idpf_target}")
     fi
     if [[ "${install_irdma}" == "true" ]]; then
       local irdma_target
-      irdma_target=$(resolve_yum_package_target "${IRDMA_PKG}" "${drv_arches}")
+      irdma_target=$(resolve_yum_package_target "${IRDMA_PKG}" "${drv_arches}" "${PIN_DRIVER_VERSION}")
       yum_targets+=("${irdma_target}")
     fi
 
@@ -759,6 +1203,7 @@ install_kernel_drivers() {
         printf '[DRY-RUN] mktemp -d /tmp/gofed_ar_rpms.XXXXXX\n'
       else
         rpm_tmp_dir=$(mktemp -d /tmp/gofed_ar_rpms.XXXXXX)
+        register_cleanup_path "${rpm_tmp_dir}"
       fi
       run_cmd dnf -y --disableexcludes=all --disablerepo="*" --enablerepo="${AR_REPO}" \
         download --arch="${drv_arches}" --destdir="${rpm_tmp_dir}" "${yum_targets[@]}"
@@ -769,12 +1214,22 @@ install_kernel_drivers() {
       fi
       run_cmd rm -rf "${rpm_tmp_dir}"
     else
-      run_cmd dnf -y --disableexcludes=all --disablerepo="ciq-sigcloud-next*" \
-        install "${yum_targets[@]}"
+      dnf_install_exact_targets \
+        --disableexcludes=all --disablerepo="ciq-sigcloud-next*" \
+        --targets "${yum_targets[@]}"
     fi
   fi
 
   run_cmd dkms autoinstall || true
+
+  local expected_dkms=()
+  if [[ "${install_idpf}" == "true" ]]; then
+    expected_dkms+=("idpf")
+  fi
+  if [[ "${install_irdma}" == "true" ]]; then
+    expected_dkms+=("irdma")
+  fi
+  verify_dkms_modules "${expected_dkms[@]}"
 }
 
 install_rdmacore() {
@@ -792,15 +1247,16 @@ install_rdmacore() {
     else
       local doca_target
       doca_target=$(resolve_yum_package_target "ibverbs-providers-irdma-doca" "${CPU_ARCH},noarch" "${doca_ver}")
-      run_cmd dnf -y --disableexcludes=all --disablerepo="*" \
-        --enablerepo="${AR_REPO}" install "${doca_target}"
+      dnf_install_exact_targets \
+        --disableexcludes=all --disablerepo="*" --enablerepo="${AR_REPO}" \
+        --targets "${doca_target}"
     fi
   elif [[ "${PKG_MANAGER}" == "apt" ]]; then
     log_info "Installing rdma-core userspace stack from ${AR_REPO}..."
-    local rdma_ver="${PIN_VERSION}"
+    local rdma_ver="${PIN_RDMACORE_VERSION}"
     if [[ "${DRY_RUN}" == "false" ]]; then
       local rdma_target
-      rdma_target=$(resolve_apt_package_target "rdma-core")
+      rdma_target=$(resolve_apt_package_target "rdma-core" "${PIN_RDMACORE_VERSION}")
       rdma_ver="${rdma_target#*=}"
     fi
     local pinned_pkgs=()
@@ -819,16 +1275,23 @@ install_rdmacore() {
     if [[ "${DRY_RUN}" == "false" ]]; then
       for p in "${YUM_RDMA_PKGS[@]}"; do
         local pkg_nevra
-        pkg_nevra=$(resolve_yum_package_target "${p}")
+        pkg_nevra=$(resolve_yum_package_target "${p}" "${CPU_ARCH},noarch" "${PIN_RDMACORE_VERSION}")
         versioned_pkgs+=("${pkg_nevra}")
       done
     else
       for p in "${YUM_RDMA_PKGS[@]}"; do
-        versioned_pkgs+=("${p}${PIN_VERSION:+-${PIN_VERSION}}")
+        versioned_pkgs+=("${p}${PIN_RDMACORE_VERSION:+-${PIN_RDMACORE_VERSION}}")
       done
     fi
-    run_cmd dnf -y --disableexcludes=all --disablerepo="ciq-sigcloud-next*" \
-      --enablerepo="${CRB_REPO},${AR_REPO}" install "${versioned_pkgs[@]}" numactl pciutils
+    local rdma_enablerepo="${AR_REPO}"
+    if [[ -n "${CRB_REPO}" && "${CRB_REPO}" != "-" ]]; then
+      rdma_enablerepo="${CRB_REPO},${AR_REPO}"
+    fi
+    dnf_install_exact_targets \
+      --disableexcludes=all --disablerepo="ciq-sigcloud-next*" \
+      --enablerepo="${rdma_enablerepo}" \
+      --targets "${versioned_pkgs[@]}" \
+      --extras numactl pciutils
     run_cmd systemctl enable --now iwpmd || true
   fi
 
@@ -925,13 +1388,18 @@ EOF
     fi
     if [[ "${DRY_RUN}" == "false" ]] && has_component "irdma" && has_idpf_pci_device; then
       local wait_sec=0
+      local found_irdma="false"
       while (( wait_sec < 30 )); do
         if has_irdma_ib_device; then
+          found_irdma="true"
           break
         fi
         sleep 1
         wait_sec=$((wait_sec + 1))
       done
+      if [[ "${found_irdma}" != "true" ]]; then
+        log_warn "Timed out after 30s waiting for an irdma InfiniBand device to appear. Check 'dmesg | grep -iE \"idpf|irdma\"' or reboot the VM ('sudo reboot')."
+      fi
     fi
   fi
 
@@ -960,8 +1428,14 @@ print_usage_summary() {
     printf 'activate the updated drivers:\n'
     printf '  sudo reboot\n'
   elif [[ "${DO_INSTALL}" == "false" ]]; then
+    local script_inv="$0"
+    case "${script_inv}" in
+      ""|bash|-bash|sh|-sh|*/bash|*/sh)
+        script_inv="./setup_hpntoolkit.sh"
+        ;;
+    esac
     printf '\nTo install HPN Toolkit packages automatically, re-run without --repo-only:\n'
-    printf '  sudo %s --install\n' "$0"
+    printf '  sudo %s --install\n' "${script_inv}"
     printf '\nOr install packages manually via %s:\n' "${PKG_MANAGER}"
     if [[ "${PKG_MANAGER}" == "apt" ]]; then
       printf '  sudo apt-get install -y idpf-dkms %s %s\n' "${IRDMA_PKG}" "${APT_RDMA_PKGS[*]}"

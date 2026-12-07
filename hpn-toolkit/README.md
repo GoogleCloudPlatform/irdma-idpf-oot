@@ -42,6 +42,10 @@ activate the updated drivers.
   ```bash
   sudo ./setup_hpntoolkit.sh --install --doca-compat
   ```
+- **Pin kernel drivers and `rdma-core` versions independently:**
+  ```bash
+  sudo ./setup_hpntoolkit.sh --driver-version=2.10.0-1 --rdmacore-version=64.0-1
+  ```
 - **Preview planned actions without modifying the system:**
   ```bash
   ./setup_hpntoolkit.sh --distro=ubuntu-2404 --dry-run
@@ -59,11 +63,22 @@ activate the updated drivers.
 | `--components <list>` | Comma-separated components: `idpf,irdma,rdmacore` (default: all). |
 | `--skip-idpf` / `--no-skip-idpf` | Skip or force `idpf-dkms` (auto-skipped on kernels >= 6.18 or `CONFIG_IDPF=y`). |
 | `--doca-compat` / `--no-doca-compat` | Enable or disable DOCA-OFED coexistence mode (auto-detected by default). |
-| `--version <ver>` | Pin package version (exact or prefix, e.g. `64.0-1`). |
+| `--driver-version <ver>` | Pin `idpf`/`irdma` kernel driver version (exact or prefix, e.g. `2.10.0-1`). |
+| `--rdmacore-version <ver>` | Pin `rdma-core` / DOCA provider version (exact or prefix, e.g. `64.0-1`). |
+| `--version <ver>` | Pin package version when `--components` selects only kernel drivers or only `rdmacore` (exact or prefix). |
 | `--dry-run` | Print planned actions without modifying the system. |
 | `-h`, `--help` | Show help message and exit. |
+
+## Repository Signature Verification
+
+Artifact Registry repository metadata is verified using Google Cloud's Artifact
+Registry signing key (`https://us-apt.pkg.dev/doc/repo-signing-key.gpg` for APT
+via `/usr/share/keyrings/hpn-toolkit-ar.gpg` and `[signed-by=...]`, and
+`repo_gpgcheck=1` with `https://us-yum.pkg.dev/doc/repo-signing-key.gpg` for
+YUM/DNF).
 
 ## License
 
 `setup_hpntoolkit.sh` is licensed under the Apache License, Version 2.0
-(`SPDX-License-Identifier: Apache-2.0`).
+(`SPDX-License-Identifier: Apache-2.0`). See [LICENSE](LICENSE) for the full
+license text.
