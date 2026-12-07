@@ -906,12 +906,12 @@ resolve_yum_package_target() {
 rpm_query_installed_evr() {
   local pkg_name="$1"
   local pkg_arch="${2:-}"
+  local query_target="${pkg_name}"
+  if [[ -n "${pkg_arch}" ]]; then
+    query_target="${pkg_name}.${pkg_arch}"
+  fi
   local raw=""
-  if [[ -n "${pkg_arch}" ]] && raw=$(rpm -q --queryformat '%{EPOCH}|%{VERSION}-%{RELEASE}\n' "${pkg_name}.${pkg_arch}" 2>/dev/null); then
-    :
-  elif raw=$(rpm -q --queryformat '%{EPOCH}|%{VERSION}-%{RELEASE}\n' "${pkg_name}" 2>/dev/null); then
-    :
-  else
+  if ! raw=$(rpm -q --queryformat '%{EPOCH}|%{VERSION}-%{RELEASE}\n' "${query_target}" 2>/dev/null); then
     return 1
   fi
   local first_line="${raw%%$'\n'*}"
