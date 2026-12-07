@@ -71,11 +71,13 @@ activate the updated drivers.
 
 ## Repository Signature Verification
 
-Artifact Registry repository metadata is verified using Google Cloud's Artifact
-Registry signing key (`https://us-apt.pkg.dev/doc/repo-signing-key.gpg` for APT
-via `/usr/share/keyrings/hpn-toolkit-ar.gpg` and `[signed-by=...]`, and
-`repo_gpgcheck=1` with `https://us-yum.pkg.dev/doc/repo-signing-key.gpg` for
-YUM/DNF).
+For APT repositories, Artifact Registry metadata is verified using Google Cloud's
+Artifact Registry signing key (`https://us-apt.pkg.dev/doc/repo-signing-key.gpg`)
+installed at `/usr/share/keyrings/hpn-toolkit-ar.gpg` and referenced via
+`[signed-by=...]`. For YUM/DNF repositories, `repo_gpgcheck=0` is used over
+HTTPS per Google Cloud Artifact Registry RPM repository configuration guidance
+(YUM `repo_gpgcheck=1` is not supported by Artifact Registry and fails on Rocky
+Linux 10).
 
 ## License
 

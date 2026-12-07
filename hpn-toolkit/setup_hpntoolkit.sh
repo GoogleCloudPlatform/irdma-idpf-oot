@@ -456,6 +456,7 @@ resolve_doca_provider_version() {
     2601*|26.01*) printf '61.1-1' ;;
     2604*|26.04*) printf '63.1-1' ;;
     2607*|26.07*) printf '64.0-1' ;;
+    2610*|26.10*) printf '64.0-1' ;;
     "") ;;
     *)
       log_warn "Unrecognized DOCA libibverbs version '${ibv_ver}'; falling back to latest ibverbs-providers-irdma-doca (use --rdmacore-version to pin explicitly)."
@@ -774,14 +775,16 @@ EOF
       run_cmd env NEEDRESTART_MODE=l DEBIAN_FRONTEND=noninteractive apt-get update || true
     fi
   else
+    # Artifact Registry does not support YUM repo_gpgcheck=1 (fails on Rocky
+    # Linux 10 with 'repomd.xml GPG signature verification error: Bad PGP
+    # signature'); transport integrity is enforced over HTTPS.
     write_file "/etc/yum.repos.d/gofed-${AR_REPO}.repo" "$(cat <<EOF
 [${AR_REPO}]
 name=HPN Toolkit Artifact Registry (${AR_REPO})
 baseurl=https://${AR_LOCATION}-yum.pkg.dev/projects/${AR_PROJECT}/${AR_REPO}
 enabled=1
-repo_gpgcheck=1
+repo_gpgcheck=0
 gpgcheck=0
-gpgkey=https://${AR_LOCATION}-yum.pkg.dev/doc/repo-signing-key.gpg
 priority=1
 metadata_expire=0
 EOF
@@ -923,6 +926,127 @@ rpm_query_installed_evr() {
   printf '%s:%s' "${ep}" "${vr}"
 }
 
+# Pure-Bash implementation of RPM's rpmvercmp() for version/release strings.
+# Prints 1 if a > b, -1 if a < b, 0 if equal.
+rpm_vercmp_str() {
+  local a="$1"
+  local b="$2"
+  local LC_ALL=C
+  if [[ "${a}" == "${b}" ]]; then
+    printf '0'
+    return 0
+  fi
+
+  local sep_re='^[^A-Za-z0-9~^]+'
+  local num_re='^[0-9]+'
+  local alpha_re='^[A-Za-z]+'
+  while [[ -n "${a}" || -n "${b}" ]]; do
+    if [[ "${a}" =~ ${sep_re} ]]; then
+      a="${a:${#BASH_REMATCH[0]}}"
+    fi
+    if [[ "${b}" =~ ${sep_re} ]]; then
+      b="${b:${#BASH_REMATCH[0]}}"
+    fi
+
+    if [[ "${a}" == ~* || "${b}" == ~* ]]; then
+      if [[ "${a}" != ~* ]]; then
+        printf '1'
+        return 0
+      fi
+      if [[ "${b}" != ~* ]]; then
+        printf '%s' '-1'
+        return 0
+      fi
+      a="${a:1}"
+      b="${b:1}"
+      continue
+    fi
+
+    if [[ "${a}" == ^* || "${b}" == ^* ]]; then
+      if [[ -z "${a}" ]]; then
+        printf '%s' '-1'
+        return 0
+      fi
+      if [[ -z "${b}" ]]; then
+        printf '1'
+        return 0
+      fi
+      if [[ "${a}" != ^* ]]; then
+        printf '1'
+        return 0
+      fi
+      if [[ "${b}" != ^* ]]; then
+        printf '%s' '-1'
+        return 0
+      fi
+      a="${a:1}"
+      b="${b:1}"
+      continue
+    fi
+
+    if [[ -z "${a}" || -z "${b}" ]]; then
+      break
+    fi
+
+    local isnum="false"
+    local seg_a=""
+    local seg_b=""
+    if [[ "${a}" =~ ${num_re} ]]; then
+      isnum="true"
+      seg_a="${BASH_REMATCH[0]}"
+      a="${a:${#seg_a}}"
+      if [[ "${b}" =~ ${num_re} ]]; then
+        seg_b="${BASH_REMATCH[0]}"
+        b="${b:${#seg_b}}"
+      fi
+    elif [[ "${a}" =~ ${alpha_re} ]]; then
+      seg_a="${BASH_REMATCH[0]}"
+      a="${a:${#seg_a}}"
+      if [[ "${b}" =~ ${alpha_re} ]]; then
+        seg_b="${BASH_REMATCH[0]}"
+        b="${b:${#seg_b}}"
+      fi
+    fi
+
+    if [[ -z "${seg_b}" ]]; then
+      if [[ "${isnum}" == "true" ]]; then
+        printf '1'
+      else
+        printf '%s' '-1'
+      fi
+      return 0
+    fi
+
+    if [[ "${isnum}" == "true" ]]; then
+      seg_a="${seg_a#"${seg_a%%[!0]*}"}"
+      seg_b="${seg_b#"${seg_b%%[!0]*}"}"
+      if (( ${#seg_a} > ${#seg_b} )); then
+        printf '1'
+        return 0
+      elif (( ${#seg_a} < ${#seg_b} )); then
+        printf '%s' '-1'
+        return 0
+      fi
+    fi
+
+    if [[ "${seg_a}" > "${seg_b}" ]]; then
+      printf '1'
+      return 0
+    elif [[ "${seg_a}" < "${seg_b}" ]]; then
+      printf '%s' '-1'
+      return 0
+    fi
+  done
+
+  if [[ -z "${a}" && -z "${b}" ]]; then
+    printf '0'
+  elif [[ -z "${a}" ]]; then
+    printf '%s' '-1'
+  else
+    printf '1'
+  fi
+}
+
 # Returns 0 if evr1 > evr2 (RPM version ordering), 1 otherwise.
 rpm_evr_gt() {
   local evr1="$1"
@@ -948,9 +1072,12 @@ rpm_evr_gt() {
     return
   fi
 
-  if command -v python3 >/dev/null 2>&1; then
-    local py_cmp=""
-    py_cmp=$(cd / && python3 -I - "${ep1}" "${vr1}" "${ep2}" "${vr2}" 2>/dev/null <<'PY' || true
+  local py_bin=""
+  for py_bin in python3 "${RPM_PLATFORM_PYTHON:-/usr/libexec/platform-python}"; do
+    [[ -n "${py_bin}" ]] || continue
+    if command -v "${py_bin}" >/dev/null 2>&1; then
+      local py_cmp=""
+      py_cmp=$(cd / && "${py_bin}" -I -c '
 import sys
 try:
   import rpm
@@ -960,24 +1087,33 @@ ep1, vr1, ep2, vr2 = sys.argv[1:5]
 v1, _, r1 = vr1.partition("-")
 v2, _, r2 = vr2.partition("-")
 print(rpm.labelCompare((ep1, v1, r1), (ep2, v2, r2)))
-PY
-)
-    if [[ "${py_cmp}" == "1" ]]; then
-      return 0
-    elif [[ "${py_cmp}" == "0" || "${py_cmp}" == "-1" ]]; then
-      return 1
+' "${ep1}" "${vr1}" "${ep2}" "${vr2}" 2>/dev/null) || true
+      if [[ "${py_cmp}" == "1" ]]; then
+        return 0
+      elif [[ "${py_cmp}" == "0" || "${py_cmp}" == "-1" ]]; then
+        return 1
+      fi
     fi
-  fi
+  done
 
   local v1="${vr1%%-*}"
-  local r1="${vr1#*-}"
+  local r1=""
+  if [[ "${vr1}" == *-* ]]; then
+    r1="${vr1#*-}"
+  fi
   local v2="${vr2%%-*}"
-  local r2="${vr2#*-}"
-  if [[ "${v1}" != "${v2}" ]]; then
-    [[ "$(printf '%s\n%s\n' "${v1}" "${v2}" | sort -V | tail -n 1)" == "${v1}" ]]
+  local r2=""
+  if [[ "${vr2}" == *-* ]]; then
+    r2="${vr2#*-}"
+  fi
+  local cmp=""
+  cmp=$(rpm_vercmp_str "${v1}" "${v2}")
+  if [[ "${cmp}" != "0" ]]; then
+    [[ "${cmp}" == "1" ]]
     return
   fi
-  [[ "$(printf '%s\n%s\n' "${r1}" "${r2}" | sort -V | tail -n 1)" == "${r1}" ]]
+  cmp=$(rpm_vercmp_str "${r1}" "${r2}")
+  [[ "${cmp}" == "1" ]]
 }
 
 # Usage: dnf_install_exact_targets <dnf_flags...> --targets <nevras...> [--extras <pkgs...>]
