@@ -196,7 +196,8 @@ destroy_wqs:
 	mutex_destroy(&adapter->queue_lock);
 
 #if IS_ENABLED(CONFIG_PCIE_PTM)
-	pci_disable_ptm(pdev);
+	if (pcie_ptm_enabled(pdev))
+		pci_disable_ptm(pdev);
 #endif /* CONFIG_PCIE_PTM */
 #ifdef HAVE_PCI_ENABLE_PCIE_ERROR_REPORTING
 	pci_disable_pcie_error_reporting(pdev);
@@ -461,7 +462,7 @@ static int idpf_probe(struct pci_dev *pdev, const struct pci_device_id *ent)
 	}
 
 #if IS_ENABLED(CONFIG_PCIE_PTM)
-	err = pci_enable_ptm(pdev, NULL);
+	err = pci_enable_ptm(pdev);
 	if (err)
 		dev_info(dev, "PCIe PTM not supported by PCIe bus/controller\n");
 
@@ -599,7 +600,8 @@ err_wq_alloc:
 	pci_disable_pcie_error_reporting(pdev);
 #endif /* HAVE_PCI_ENABLE_PCIE_ERROR_REPORTING */
 #if IS_ENABLED(CONFIG_PCIE_PTM)
-	pci_disable_ptm(pdev);
+	if (pcie_ptm_enabled(pdev))
+		pci_disable_ptm(pdev);
 #endif /* CONFIG_PCIE_PTM */
 err_free:
 #ifdef DEVLINK_ENABLED
