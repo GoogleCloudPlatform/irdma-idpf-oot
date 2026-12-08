@@ -54,6 +54,9 @@
 #if (!defined(__OFED_BUILD__) && !defined(__OFED_4_8__)) ||                    \
     defined(__DOCA_OFED__)
 #include "irdma_kcompat_gen.h"
+#ifdef IRDMA_HAVE_RDMA_ITER_H
+#include <rdma/iter.h>
+#endif
 #endif
 #include "distro_ver.h"
 

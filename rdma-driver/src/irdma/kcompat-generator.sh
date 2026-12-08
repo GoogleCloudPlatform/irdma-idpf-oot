@@ -225,9 +225,32 @@ function gen-other() {
 
 function gen-rdma() {
 	um='include/rdma/ib_umem.h'
+	it='include/rdma/iter.h'
 	iv='include/rdma/ib_verbs.h'
+	local um_has
 	gen HAVE_IB_UMEM_SG_HEAD if struct ib_umem matches sg_head in "$um"
-	gen NEED_RDMA_UMEM_BLOCK_ITER_NEXT if fun __rdma_umem_block_iter_next absent in "$um"
+	# Anchor #include_next (stricter than kcompat-lib.sh) so comments mentioning
+	# include_next do not leak host KSRC_ADDTL headers into standalone OFED trees.
+	if [ -e "$um" ] && ! grep -qE '^[[:space:]]*#[[:space:]]*include_next' "$um"; then
+		um_has="$(KSRC_ADDTL=""; find-fun-decl __rdma_umem_block_iter_next "$um")"
+		if [ -z "$um_has" ]; then
+			(
+				KSRC_ADDTL=""
+				if [ -e "$it" ]; then
+					gen IRDMA_HAVE_RDMA_ITER_H if fun __rdma_umem_block_iter_next in "$it"
+					gen NEED_RDMA_UMEM_BLOCK_ITER_NEXT if fun __rdma_umem_block_iter_next absent in "$it"
+				else
+					gen NEED_RDMA_UMEM_BLOCK_ITER_NEXT if fun __rdma_umem_block_iter_next absent in "$um"
+				fi
+			)
+		fi
+	else
+		um_has="$(find-fun-decl __rdma_umem_block_iter_next "$um")"
+		if [ -z "$um_has" ]; then
+			gen IRDMA_HAVE_RDMA_ITER_H if fun __rdma_umem_block_iter_next in "$it"
+			gen NEED_RDMA_UMEM_BLOCK_ITER_NEXT if fun __rdma_umem_block_iter_next absent in "$it"
+		fi
+	fi
 	gen HAVE_IB_UMEM_NUM_DMA_BLOCKS if fun ib_umem_num_dma_blocks in "$um"
 	gen NEED_IRQ_UPDATE_AFFINITY_HINT if fun irq_update_affinity_hint absent in include/linux/interrupt.h
 }
