@@ -1,0 +1,316 @@
+# SPDX-License-Identifier: BSD-2-Clause
+# Copyright (c) 2026 Google LLC
+
+diff --git a/prov/gprov/src/gprov.h b/prov/gprov/src/gprov.h
+index f6284cf..c2b59ab 100644
+--- a/prov/gprov/src/gprov.h
++++ b/prov/gprov/src/gprov.h
+@@ -65,10 +65,27 @@ struct gprov_topology {
+ 	uint64_t max_qp;
+ 	enum gprov_launcher_type launcher;
+ 	int auto_selected_mode;
++	bool app_override;
++	const char *app_name;
+ };
+ 
++static inline const char *gprov_path_basename(const char *path)
++{
++	const char *base, *slash;
++
++	if (!path || *path == '\0')
++		return NULL;
++
++	slash = strrchr(path, '/');
++	base = slash ? slash + 1 : path;
++	return *base != '\0' ? base : NULL;
++}
++
+ uint32_t gprov_get_arch_cores(void);
+ uint64_t gprov_get_max_qp_threshold(void);
++void gprov_set_process_argv0(const char *argv0);
++const char *gprov_match_starccm_binary(const char *path);
++const char *gprov_detect_starccm_app(void);
+ int gprov_evaluate_scale_policy(struct gprov_topology *topo);
+ 
+ /*
+diff --git a/prov/gprov/src/gprov_init.c b/prov/gprov/src/gprov_init.c
+index 6d2e551..1820ef9 100644
+--- a/prov/gprov/src/gprov_init.c
++++ b/prov/gprov/src/gprov_init.c
+@@ -203,16 +203,15 @@ uint32_t gprov_parse_hint_mask(const char *hint)
+  */
+ static const char *gprov_get_cli_prov(int argc, char **argv)
+ {
+-	const char *prog, *slash;
++	const char *prog;
+ 	const char *prov = NULL;
+ 
+-	if (argc <= 1 || !argv || !argv[0])
++	if (argc <= 1 || !argv)
+ 		return NULL;
+ 
+-	slash = strrchr(argv[0], '/');
+-	prog = slash ? slash + 1 : argv[0];
+-
+-	if (strncmp(prog, "fi_", 3) != 0 && strncmp(prog, "lt-fi_", 6) != 0)
++	prog = gprov_path_basename(argv[0]);
++	if (!prog ||
++	    (strncmp(prog, "fi_", 3) != 0 && strncmp(prog, "lt-fi_", 6) != 0))
+ 		return NULL;
+ 
+ 	for (int i = 1; i < argc && argv[i]; i++) {
+@@ -261,6 +260,9 @@ static __attribute__((constructor)) void gprov_init_env_filter(int argc,
+ 	uint32_t impi_mask = gprov_parse_hint_mask(impi_env);
+ 	uint32_t cli_mask = gprov_parse_hint_mask(cli_prov);
+ 
++	if (argc > 0 && argv && argv[0])
++		gprov_set_process_argv0(argv[0]);
++
+ 	gprov_surviving_mask = fi_mask & impi_mask & cli_mask;
+ 
+ 	if (gprov_surviving_mask != 0) {
+@@ -398,30 +400,47 @@ int gprov_resolve_backend(uint32_t version, const char *node,
+ 				  "backend");
+ 		} else {
+ 			struct gprov_topology topo;
++			const char *selected_desc;
++
+ 			gprov_evaluate_scale_policy(&topo);
+ 
+ 			if (topo.auto_selected_mode == GPROV_MODE_RXM) {
+ 				start_idx = 1;
+ 				end_idx = 2;
++				selected_desc = "verbs;ofi_rxm (mode 0)";
++			} else {
++				start_idx = 0;
++				end_idx = 1;
++				selected_desc = "psm3 (mode 1)";
++			}
++
++			if (topo.app_override) {
++				GPROV_LOG("Application-aware auto-selection: "
++					  "app=%s (launcher=%d, R=%" PRIu64
++					  ", PPN_eff=%" PRIu32 ", CC=%" PRIu64
++					  ", MaxQP=%" PRIu64 ") -> Selected %s",
++					  topo.app_name ? topo.app_name :
++							  "unknown",
++					  topo.launcher, topo.total_ranks,
++					  topo.ppn_eff, topo.connection_ceiling,
++					  topo.max_qp, selected_desc);
++			} else if (topo.auto_selected_mode == GPROV_MODE_RXM) {
+ 				GPROV_LOG("Scale-aware auto-selection: "
+ 					  "launcher=%d, R=%" PRIu64
+-					  ", PPN_eff=%" PRIu32
+-					  ", CC=%" PRIu64 " < MaxQP=%" PRIu64
+-					  " -> Selected verbs;ofi_rxm (mode 0)",
++					  ", PPN_eff=%" PRIu32 ", CC=%" PRIu64
++					  " < MaxQP=%" PRIu64 " -> Selected %s",
+ 					  topo.launcher, topo.total_ranks,
+-					  topo.ppn_eff,
+-					  topo.connection_ceiling, topo.max_qp);
++					  topo.ppn_eff, topo.connection_ceiling,
++					  topo.max_qp, selected_desc);
+ 			} else {
+-				start_idx = 0;
+-				end_idx = 1;
+ 				GPROV_LOG("Scale-aware auto-selection: "
+ 					  "launcher=%d, R=%" PRIu64
+-					  ", PPN_eff=%" PRIu32
+-					  ", CC=%" PRIu64 " >= MaxQP=%" PRIu64
+-					  " -> Selected psm3 (mode 1)",
++					  ", PPN_eff=%" PRIu32 ", CC=%" PRIu64
++					  " >= MaxQP=%" PRIu64
++					  " -> Selected %s",
+ 					  topo.launcher, topo.total_ranks,
+-					  topo.ppn_eff,
+-					  topo.connection_ceiling, topo.max_qp);
++					  topo.ppn_eff, topo.connection_ceiling,
++					  topo.max_qp, selected_desc);
+ 			}
+ 		}
+ 	}
+diff --git a/prov/gprov/src/gprov_scale_policy.c b/prov/gprov/src/gprov_scale_policy.c
+index 374ca6d..76e0071 100644
+--- a/prov/gprov/src/gprov_scale_policy.c
++++ b/prov/gprov/src/gprov_scale_policy.c
+@@ -33,13 +33,149 @@
+ #include "gprov.h"
+ #include <ctype.h>
+ #include <errno.h>
++#include <fcntl.h>
+ #include <inttypes.h>
++#include <limits.h>
+ #include <ofi_prov.h>
+ #include <unistd.h>
+ 
++#ifndef PATH_MAX
++#define PATH_MAX 4096
++#endif
++
++#ifndef NAME_MAX
++#define NAME_MAX 255
++#endif
++
+ /* Policy overcommit ceiling inside the oversubscription-sensitive window */
+ #define GPROV_MAX_OVERCOMMIT_FACTOR 2ULL
+ 
++static char gprov_process_basename[NAME_MAX + 1];
++
++void gprov_set_process_argv0(const char *argv0)
++{
++	const char *base = gprov_path_basename(argv0);
++	size_t len;
++
++	if (!base) {
++		gprov_process_basename[0] = '\0';
++		return;
++	}
++
++	len = strlen(base);
++	if (len >= sizeof(gprov_process_basename)) {
++		gprov_process_basename[0] = '\0';
++		return;
++	}
++
++	memcpy(gprov_process_basename, base, len + 1);
++}
++
++const char *gprov_match_starccm_binary(const char *path)
++{
++	static const char *const starccm_binaries[] = {
++		"star-ccm+",
++		"starccm+",
++		"starccm+.bin",
++	};
++	const char *base = gprov_path_basename(path);
++
++	if (!base)
++		return NULL;
++
++	for (size_t i = 0; i < count_of(starccm_binaries); i++) {
++		if (strcmp(base, starccm_binaries[i]) == 0)
++			return starccm_binaries[i];
++	}
++
++	return NULL;
++}
++
++static bool gprov_read_proc_cmdline_argv0(char *buf, size_t buf_sz)
++{
++	int fd;
++	int flags = O_RDONLY;
++	size_t total = 0;
++
++	if (!buf || buf_sz < 2)
++		return false;
++
++#ifdef O_CLOEXEC
++	flags |= O_CLOEXEC;
++#endif
++	fd = open("/proc/self/cmdline", flags);
++	if (fd < 0)
++		return false;
++
++	while (total < buf_sz - 1) {
++		ssize_t n = read(fd, buf + total, buf_sz - 1 - total);
++		if (n < 0) {
++			if (errno == EINTR)
++				continue;
++			close(fd);
++			return false;
++		}
++		if (n == 0)
++			break;
++		if (memchr(buf + total, '\0', (size_t) n) != NULL) {
++			total += (size_t) n;
++			close(fd);
++			buf[total] = '\0';
++			return buf[0] != '\0';
++		}
++		total += (size_t) n;
++	}
++	close(fd);
++
++	if (total == 0 || total >= buf_sz - 1)
++		return false;
++
++	buf[total] = '\0';
++	return true;
++}
++
++/*
++ * Detects whether the current process is a Star-CCM+ binary using a 3-layer
++ * fallback:
++ *  1. Constructor-captured argv[0] basename (gprov_process_basename).
++ *  2. /proc/self/cmdline argv[0] (only if layer 1 did not capture a basename,
++ *     e.g. loader did not pass (argc, argv) to the constructor).
++ *  3. readlink("/proc/self/exe") (only if neither argv[0] layer matched, e.g.
++ *     a wrapper rewrote argv[0] when launching star-ccm+).
++ */
++const char *gprov_detect_starccm_app(void)
++{
++	static const char deleted_suffix[] = " (deleted)";
++	const size_t deleted_len = sizeof(deleted_suffix) - 1;
++	const char *match;
++	char path_buf[PATH_MAX];
++	ssize_t len;
++
++	if (gprov_process_basename[0] != '\0') {
++		match = gprov_match_starccm_binary(gprov_process_basename);
++		if (match != NULL)
++			return match;
++	} else if (gprov_read_proc_cmdline_argv0(path_buf, sizeof(path_buf))) {
++		match = gprov_match_starccm_binary(path_buf);
++		if (match != NULL)
++			return match;
++	}
++
++	len = readlink("/proc/self/exe", path_buf, sizeof(path_buf) - 1);
++	if (len > 0 && (size_t) len < sizeof(path_buf) - 1) {
++		path_buf[len] = '\0';
++		if ((size_t) len > deleted_len &&
++		    strcmp(path_buf + len - deleted_len, deleted_suffix) == 0)
++			path_buf[len - deleted_len] = '\0';
++
++		match = gprov_match_starccm_binary(path_buf);
++		if (match != NULL)
++			return match;
++	}
++
++	return NULL;
++}
++
+ static bool gprov_parse_u64_env(const char *name, uint64_t *out)
+ {
+ 	const char *s = getenv(name);
+@@ -142,6 +278,7 @@ static uint32_t gprov_worst_case_ppn(uint64_t ranks, uint64_t max_qp)
+ int gprov_evaluate_scale_policy(struct gprov_topology *topo)
+ {
+ 	uint64_t ranks = 0;
++	const char *starccm_app;
+ 
+ 	memset(topo, 0, sizeof(*topo));
+ 	topo->max_qp = gprov_get_max_qp_threshold();
+@@ -192,7 +329,7 @@ int gprov_evaluate_scale_policy(struct gprov_topology *topo)
+ 	topo->ppn_eff = 1;
+ 	topo->connection_ceiling = 0;
+ 	topo->auto_selected_mode = GPROV_MODE_RXM;
+-	return 0;
++	goto apply_app_policy;
+ 
+ compute_decision:
+ 	if (topo->total_ranks == 0)
+@@ -212,5 +349,13 @@ compute_decision:
+ 		topo->auto_selected_mode = GPROV_MODE_PSM3;
+ 	}
+ 
++apply_app_policy:
++	starccm_app = gprov_detect_starccm_app();
++	if (starccm_app != NULL) {
++		topo->app_override = true;
++		topo->app_name = starccm_app;
++		topo->auto_selected_mode = GPROV_MODE_PSM3;
++	}
++
+ 	return 0;
+ }

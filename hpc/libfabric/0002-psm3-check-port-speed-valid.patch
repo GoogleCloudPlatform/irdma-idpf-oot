@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: BSD-2-Clause
+# Copyright (c) 2026 Google LLC
+# Backport of upstream ofiwg/libfabric PR #13317 (commit a3b709a4022568edd9f3ab6240131c627cedac49).
+
+diff --git a/prov/psm3/psm3/psm2_hal.c b/prov/psm3/psm3/psm2_hal.c
+index 8ff4398..f82f33f 100644
+--- a/prov/psm3/psm3/psm2_hal.c
++++ b/prov/psm3/psm3/psm2_hal.c
+@@ -245,7 +245,7 @@ int psm3_hal_pre_init_cache_func(enum psmi_hal_pre_init_cache_func_krnls k, ...)
+ 							rv = p->hfp_get_port_speed(unit,port,&p->params.port_speed[i]);
+ 							p->params.port_speed_valid[i] = rv == 0 ? 1 : -1;
+ 						}
+-						rv = (p->params.port_subnet_valid[i] ==1)? 0: -1;
++						rv = (p->params.port_speed_valid[i] == 1) ? 0 : -1;
+ 						if (rv == 0) {
+ 							uint64_t *speed = va_arg(ap, uint64_t*);
+ 							if (speed) *speed = p->params.port_speed[i];

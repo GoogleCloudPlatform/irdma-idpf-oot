@@ -1,0 +1,2968 @@
+# SPDX-License-Identifier: BSD-2-Clause
+# Copyright (c) 2026 Google LLC
+
+diff --git a/Makefile.am b/Makefile.am
+index 58a6059..2266cca 100644
+--- a/Makefile.am
++++ b/Makefile.am
+@@ -531,3 +531,5 @@ am__is_gnu_make = { \
+     false; \
+   fi; \
+ }
++
++include prov/gprov/Makefile.include
+diff --git a/configure.ac b/configure.ac
+index b01a060..36d4b52 100644
+--- a/configure.ac
++++ b/configure.ac
+@@ -1160,6 +1160,7 @@ AS_CASE(["$LD"],
+ dnl Provider-specific checks
+ FI_PROVIDER_INIT
+ FI_PROVIDER_SETUP([psm2])
++FI_PROVIDER_SETUP([gprov])
+ FI_PROVIDER_SETUP([psm3])
+ FI_PROVIDER_SETUP([sockets])
+ FI_PROVIDER_SETUP([verbs])
+diff --git a/include/ofi_prov.h b/include/ofi_prov.h
+index ac29212..80db57f 100644
+--- a/include/ofi_prov.h
++++ b/include/ofi_prov.h
+@@ -101,6 +101,17 @@ PSM2_INI ;
+ #  define PSM2_INIT NULL
+ #endif
+ 
++#if (HAVE_GPROV) && (HAVE_GPROV_DL)
++#define GPROV_INI  FI_EXT_INI
++#define GPROV_INIT NULL
++#elif (HAVE_GPROV)
++#define GPROV_INI  INI_SIG(fi_gprov_ini)
++#define GPROV_INIT fi_gprov_ini()
++GPROV_INI;
++#else
++#define GPROV_INIT NULL
++#endif
++
+ #if (HAVE_PSM3) && (HAVE_PSM3_DL)
+ #  define PSM3_INI FI_EXT_INI
+ #  define PSM3_INIT NULL
+diff --git a/prov/gprov/Makefile.include b/prov/gprov/Makefile.include
+new file mode 100644
+index 0000000..e15f23f
+--- /dev/null
++++ b/prov/gprov/Makefile.include
+@@ -0,0 +1,24 @@
++if HAVE_GPROV
++_gprov_files = \
++	prov/gprov/src/gprov.h \
++	prov/gprov/src/gprov_tuning.h \
++	prov/gprov/src/gprov_tuning.c \
++	prov/gprov/src/gprov_init.c \
++	prov/gprov/src/gprov_scale_policy.c \
++	prov/gprov/src/gprov_fabric.c \
++	prov/gprov/src/gprov_domain.c \
++	prov/gprov/src/gprov_eq.c \
++	prov/gprov/src/gprov_ep.c
++
++if HAVE_GPROV_DL
++pkglib_LTLIBRARIES += libgprov-fi.la
++libgprov_fi_la_SOURCES = $(_gprov_files) $(common_srcs)
++libgprov_fi_la_LIBADD = $(linkback) $(gprov_LIBS)
++libgprov_fi_la_LDFLAGS = -module -avoid-version -shared -export-dynamic
++libgprov_fi_la_DEPENDENCIES = $(linkback)
++else
++src_libfabric_la_SOURCES += $(_gprov_files)
++src_libfabric_la_LIBADD += $(gprov_LIBS)
++endif
++
++endif HAVE_GPROV
+diff --git a/prov/gprov/configure.m4 b/prov/gprov/configure.m4
+new file mode 100644
+index 0000000..fc4a43f
+--- /dev/null
++++ b/prov/gprov/configure.m4
+@@ -0,0 +1,9 @@
++AC_DEFUN([FI_GPROV_CONFIGURE], [
++	gprov_happy=1
++	AS_IF([test $gprov_happy -eq 1], [
++		AC_DEFINE([HAVE_GPROV], [1], [Define to 1 if the gprov provider is enabled])
++		$1
++	], [
++		$2
++	])
++])
+diff --git a/prov/gprov/src/gprov.h b/prov/gprov/src/gprov.h
+new file mode 100644
+index 0000000..f6284cf
+--- /dev/null
++++ b/prov/gprov/src/gprov.h
+@@ -0,0 +1,154 @@
++#ifndef GPROV_H
++#define GPROV_H
++
++#include <ofi.h>
++#include <ofi_prov.h>
++#include <ofi_util.h>
++#include <rdma/fabric.h>
++#include <rdma/fi_atomic.h>
++#include <rdma/fi_cm.h>
++#include <rdma/fi_domain.h>
++#include <rdma/fi_endpoint.h>
++#include <rdma/fi_eq.h>
++#include <rdma/fi_errno.h>
++#include <rdma/fi_ext.h>
++#include <rdma/fi_rma.h>
++#include <rdma/fi_tagged.h>
++#include <rdma/providers/fi_log.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++#define GPROV_LOG(fmt, ...) \
++	FI_INFO(&gprov_prov, FI_LOG_CORE, fmt "\n", ##__VA_ARGS__)
++
++#define GPROV_DBG(fmt, ...) \
++	FI_DBG(&gprov_prov, FI_LOG_CORE, fmt "\n", ##__VA_ARGS__)
++
++#define GPROV_WARN(fmt, ...) \
++	FI_WARN(&gprov_prov, FI_LOG_CORE, fmt "\n", ##__VA_ARGS__)
++
++extern struct fi_provider gprov_prov;
++extern char gprov_active_backend[64];
++
++#define GPROV_DEFAULT_MAX_QP	 800000ULL
++#define GPROV_DEFAULT_ARCH_CORES 192
++
++#define GPROV_MASK_NONE 0x0U
++#define GPROV_MASK_PSM3 (1U << 0)
++#define GPROV_MASK_RXM	(1U << 1)
++#define GPROV_MASK_ALL	(GPROV_MASK_PSM3 | GPROV_MASK_RXM)
++
++bool gprov_is_env_injection_skipped(void);
++uint32_t gprov_parse_env_filter_mask(const char *filter);
++uint32_t gprov_parse_hint_mask(const char *hint);
++
++enum gprov_mode {
++	GPROV_MODE_AUTO = -1,
++	GPROV_MODE_RXM = 0,
++	GPROV_MODE_PSM3 = 1,
++};
++
++enum gprov_launcher_type {
++	GPROV_LAUNCHER_UNKNOWN = 0,
++	GPROV_LAUNCHER_OVERRIDE,
++	GPROV_LAUNCHER_SLURM,
++	GPROV_LAUNCHER_OPENMPI,
++	GPROV_LAUNCHER_INTELMPI,
++	GPROV_LAUNCHER_STANDALONE,
++};
++
++struct gprov_topology {
++	uint64_t total_ranks;
++	uint32_t ppn_eff;
++	uint64_t connection_ceiling;
++	uint64_t max_qp;
++	enum gprov_launcher_type launcher;
++	int auto_selected_mode;
++};
++
++uint32_t gprov_get_arch_cores(void);
++uint64_t gprov_get_max_qp_threshold(void);
++int gprov_evaluate_scale_policy(struct gprov_topology *topo);
++
++/*
++ * Object wrapping structures
++ */
++
++struct gprov_fabric {
++	struct fid_fabric fabric;
++	struct fid_fabric *backend_fabric;
++};
++
++struct gprov_domain {
++	struct fid_domain domain;
++	struct fid_domain *backend_domain;
++	struct gprov_fabric *fabric;
++};
++
++struct gprov_eq {
++	struct fid_eq eq;
++	struct fid_eq *backend_eq;
++	struct gprov_fabric *fabric;
++};
++
++struct gprov_mr {
++	struct fid_mr mr;
++	struct fid_mr *backend_mr;
++	struct gprov_domain *domain;
++};
++
++struct gprov_pep {
++	struct fid_pep pep;
++	struct fid_pep *backend_pep;
++	struct gprov_fabric *fabric;
++};
++
++struct gprov_ep {
++	struct fid_ep ep;
++	struct fid_ep *backend_ep;
++	struct gprov_domain *domain;
++};
++
++/* Convert gprov wrapped fid to backend fid */
++struct fid *gprov_to_backend_fid(const struct fid *fid);
++int gprov_bind(struct fid *fid, struct fid *bfid, uint64_t flags);
++int gprov_control(struct fid *fid, int command, void *arg);
++
++/* Macro to define standard fid ops and close handler */
++#define GPROV_DEFINE_FID_OPS(name, struct_type, fid_member, backend_member)    \
++	static int gprov_##name##_close(struct fid *fid)                       \
++	{                                                                      \
++		struct struct_type *obj =                                      \
++			container_of(fid, struct struct_type, fid_member.fid); \
++		int ret = 0;                                                   \
++		if (obj->backend_member)                                       \
++			ret = fi_close(&obj->backend_member->fid);             \
++		free(obj);                                                     \
++		return ret;                                                    \
++	}                                                                      \
++	static struct fi_ops gprov_##name##_fi_ops = {                         \
++		.size = sizeof(struct fi_ops),                                 \
++		.close = gprov_##name##_close,                                 \
++		.bind = gprov_bind,                                            \
++		.control = gprov_control,                                      \
++		.ops_open = fi_no_ops_open,                                    \
++	};
++
++/* Operations */
++int gprov_fabric_open(struct fi_fabric_attr *attr, struct fid_fabric **fabric,
++		      void *context);
++int gprov_domain_open(struct fid_fabric *fabric, struct fi_info *info,
++		      struct fid_domain **dom, void *context);
++int gprov_ep_open(struct fid_domain *domain, struct fi_info *info,
++		  struct fid_ep **ep, void *context);
++int gprov_pep_open(struct fid_fabric *fabric, struct fi_info *info,
++		   struct fid_pep **pep, void *context);
++int gprov_eq_open(struct fid_fabric *fabric, struct fi_eq_attr *attr,
++		  struct fid_eq **eq, void *context);
++
++int gprov_resolve_backend(uint32_t version, const char *node,
++			  const char *service, uint64_t flags,
++			  const struct fi_info *hints, struct fi_info **info);
++
++#endif /* GPROV_H */
+diff --git a/prov/gprov/src/gprov_domain.c b/prov/gprov/src/gprov_domain.c
+new file mode 100644
+index 0000000..65859f1
+--- /dev/null
++++ b/prov/gprov/src/gprov_domain.c
+@@ -0,0 +1,168 @@
++#include "gprov.h"
++#include <ofi_enosys.h>
++
++GPROV_DEFINE_FID_OPS(domain, gprov_domain, domain, backend_domain)
++
++static int gprov_domain_av_open(struct fid_domain *domain,
++				struct fi_av_attr *attr, struct fid_av **av,
++				void *context)
++{
++	struct gprov_domain *gprov_dom =
++		container_of(domain, struct gprov_domain, domain);
++	return fi_av_open(gprov_dom->backend_domain, attr, av, context);
++}
++
++static int gprov_domain_cq_open(struct fid_domain *domain,
++				struct fi_cq_attr *attr, struct fid_cq **cq,
++				void *context)
++{
++	struct gprov_domain *gprov_dom =
++		container_of(domain, struct gprov_domain, domain);
++	return fi_cq_open(gprov_dom->backend_domain, attr, cq, context);
++}
++
++static int gprov_domain_cntr_open(struct fid_domain *domain,
++				  struct fi_cntr_attr *attr,
++				  struct fid_cntr **cntr, void *context)
++{
++	struct gprov_domain *gprov_dom =
++		container_of(domain, struct gprov_domain, domain);
++	return fi_cntr_open(gprov_dom->backend_domain, attr, cntr, context);
++}
++
++static int gprov_domain_endpoint2(struct fid_domain *domain,
++				  struct fi_info *info, struct fid_ep **ep,
++				  uint64_t flags, void *context)
++{
++	return gprov_ep_open(domain, info, ep, context);
++}
++
++static struct fi_ops_domain gprov_domain_ops = {
++	.size = sizeof(struct fi_ops_domain),
++	.av_open = gprov_domain_av_open,
++	.cq_open = gprov_domain_cq_open,
++	.endpoint = gprov_ep_open,
++	.scalable_ep = fi_no_scalable_ep,
++	.cntr_open = gprov_domain_cntr_open,
++	.poll_open = fi_no_poll_open,
++	.stx_ctx = fi_no_stx_context,
++	.srx_ctx = fi_no_srx_context,
++	.query_atomic = fi_no_query_atomic,
++	.query_collective = fi_no_query_collective,
++	.endpoint2 = gprov_domain_endpoint2,
++};
++
++GPROV_DEFINE_FID_OPS(mr, gprov_mr, mr, backend_mr)
++
++static int gprov_mr_regattr(struct fid *fid, const struct fi_mr_attr *attr,
++			    uint64_t flags, struct fid_mr **mr)
++{
++	struct gprov_domain *gprov_dom =
++		container_of(fid, struct gprov_domain, domain.fid);
++	struct gprov_mr *gprov_mr;
++	int ret;
++
++	gprov_mr = calloc(1, sizeof(*gprov_mr));
++	if (!gprov_mr)
++		return -FI_ENOMEM;
++
++	gprov_mr->domain = gprov_dom;
++	gprov_mr->mr.fid.fclass = FI_CLASS_MR;
++	gprov_mr->mr.fid.context = attr ? attr->context : NULL;
++	gprov_mr->mr.fid.ops = &gprov_mr_fi_ops;
++
++	ret = fi_mr_regattr(gprov_dom->backend_domain, attr, flags,
++			    &gprov_mr->backend_mr);
++	if (ret) {
++		free(gprov_mr);
++		return ret;
++	}
++
++	gprov_mr->mr.mem_desc = gprov_mr->backend_mr->mem_desc;
++	gprov_mr->mr.key = gprov_mr->backend_mr->key;
++	*mr = &gprov_mr->mr;
++	return FI_SUCCESS;
++}
++
++static int gprov_mr_regv(struct fid *fid, const struct iovec *iov, size_t count,
++			 uint64_t access, uint64_t offset,
++			 uint64_t requested_key, uint64_t flags,
++			 struct fid_mr **mr, void *context)
++{
++	struct fi_mr_attr attr;
++
++	memset(&attr, 0, sizeof(attr));
++	attr.mr_iov = iov;
++	attr.iov_count = count;
++	attr.access = access;
++	attr.offset = offset;
++	attr.requested_key = requested_key;
++	attr.context = context;
++
++	return gprov_mr_regattr(fid, &attr, flags, mr);
++}
++
++static int gprov_mr_reg(struct fid *fid, const void *buf, size_t len,
++			uint64_t access, uint64_t offset,
++			uint64_t requested_key, uint64_t flags,
++			struct fid_mr **mr, void *context)
++{
++	struct iovec iov;
++
++	iov.iov_base = (void *) buf;
++	iov.iov_len = len;
++
++	return gprov_mr_regv(fid, &iov, 1, access, offset, requested_key, flags,
++			     mr, context);
++}
++
++static struct fi_ops_mr gprov_mr_ops = {
++	.size = sizeof(struct fi_ops_mr),
++	.reg = gprov_mr_reg,
++	.regv = gprov_mr_regv,
++	.regattr = gprov_mr_regattr,
++};
++
++int gprov_domain_open(struct fid_fabric *fabric, struct fi_info *info,
++		      struct fid_domain **dom, void *context)
++{
++	struct gprov_fabric *gprov_fab =
++		container_of(fabric, struct gprov_fabric, fabric);
++	struct gprov_domain *gprov_dom;
++	struct fi_info *backend_info = NULL;
++	int ret;
++
++	gprov_dom = calloc(1, sizeof(*gprov_dom));
++	if (!gprov_dom)
++		return -FI_ENOMEM;
++
++	gprov_dom->fabric = gprov_fab;
++	gprov_dom->domain.fid.fclass = FI_CLASS_DOMAIN;
++	gprov_dom->domain.fid.context = context;
++	gprov_dom->domain.fid.ops = &gprov_domain_fi_ops;
++	gprov_dom->domain.ops = &gprov_domain_ops;
++	gprov_dom->domain.mr = &gprov_mr_ops;
++
++	if (info) {
++		backend_info = fi_dupinfo(info);
++		if (backend_info && backend_info->fabric_attr) {
++			free(backend_info->fabric_attr->prov_name);
++			backend_info->fabric_attr->prov_name =
++				strdup(gprov_active_backend);
++		}
++	}
++
++	ret = fi_domain(gprov_fab->backend_fabric,
++			backend_info ? backend_info : info,
++			&gprov_dom->backend_domain, context);
++	if (backend_info)
++		fi_freeinfo(backend_info);
++
++	if (ret) {
++		free(gprov_dom);
++		return ret;
++	}
++
++	*dom = &gprov_dom->domain;
++	return FI_SUCCESS;
++}
+diff --git a/prov/gprov/src/gprov_ep.c b/prov/gprov/src/gprov_ep.c
+new file mode 100644
+index 0000000..128986d
+--- /dev/null
++++ b/prov/gprov/src/gprov_ep.c
+@@ -0,0 +1,619 @@
++#include "gprov.h"
++#include <ofi_enosys.h>
++
++static inline struct fid_ep *gprov_to_backend_ep(struct fid_ep *ep)
++{
++	return container_of(ep, struct gprov_ep, ep)->backend_ep;
++}
++
++static inline struct fid_pep *gprov_to_backend_pep(struct fid_pep *pep)
++{
++	return container_of(pep, struct gprov_pep, pep)->backend_pep;
++}
++
++GPROV_DEFINE_FID_OPS(ep, gprov_ep, ep, backend_ep)
++
++static ssize_t gprov_ep_cancel(fid_t fid, void *context)
++{
++	struct fid *backend_fid = gprov_to_backend_fid(fid);
++	if (!backend_fid)
++		return -FI_EINVAL;
++	struct fid_ep *backend_ep =
++		container_of(backend_fid, struct fid_ep, fid);
++	if (!backend_ep->ops || !backend_ep->ops->cancel)
++		return -FI_ENOSYS;
++	return backend_ep->ops->cancel(&backend_ep->fid, context);
++}
++
++static int gprov_ep_getopt(fid_t fid, int level, int optname, void *optval,
++			   size_t *optlen)
++{
++	struct fid *backend_fid = gprov_to_backend_fid(fid);
++	if (!backend_fid)
++		return -FI_EINVAL;
++	struct fid_ep *backend_ep =
++		container_of(backend_fid, struct fid_ep, fid);
++	if (!backend_ep->ops || !backend_ep->ops->getopt)
++		return -FI_ENOSYS;
++	return backend_ep->ops->getopt(&backend_ep->fid, level, optname, optval,
++				       optlen);
++}
++
++static int gprov_ep_setopt(fid_t fid, int level, int optname,
++			   const void *optval, size_t optlen)
++{
++	struct fid *backend_fid = gprov_to_backend_fid(fid);
++	if (!backend_fid)
++		return -FI_EINVAL;
++	struct fid_ep *backend_ep =
++		container_of(backend_fid, struct fid_ep, fid);
++	if (!backend_ep->ops || !backend_ep->ops->setopt)
++		return -FI_ENOSYS;
++	return backend_ep->ops->setopt(&backend_ep->fid, level, optname, optval,
++				       optlen);
++}
++
++static struct fi_ops_ep gprov_ep_ops = {
++	.size = sizeof(struct fi_ops_ep),
++	.cancel = gprov_ep_cancel,
++	.getopt = gprov_ep_getopt,
++	.setopt = gprov_ep_setopt,
++	.tx_ctx = fi_no_tx_ctx,
++	.rx_ctx = fi_no_rx_ctx,
++	.rx_size_left = fi_no_rx_size_left,
++	.tx_size_left = fi_no_tx_size_left,
++};
++
++/* MSG OPS */
++static ssize_t gprov_msg_recv(struct fid_ep *ep, void *buf, size_t len,
++			      void *desc, fi_addr_t src_addr, void *context)
++{
++	return fi_recv(gprov_to_backend_ep(ep), buf, len, desc, src_addr,
++		       context);
++}
++
++static ssize_t gprov_msg_recvv(struct fid_ep *ep, const struct iovec *iov,
++			       void **desc, size_t count, fi_addr_t src_addr,
++			       void *context)
++{
++	return fi_recvv(gprov_to_backend_ep(ep), iov, desc, count, src_addr,
++			context);
++}
++
++static ssize_t gprov_msg_recvmsg(struct fid_ep *ep, const struct fi_msg *msg,
++				 uint64_t flags)
++{
++	return fi_recvmsg(gprov_to_backend_ep(ep), msg, flags);
++}
++
++static ssize_t gprov_msg_send(struct fid_ep *ep, const void *buf, size_t len,
++			      void *desc, fi_addr_t dest_addr, void *context)
++{
++	return fi_send(gprov_to_backend_ep(ep), buf, len, desc, dest_addr,
++		       context);
++}
++
++static ssize_t gprov_msg_sendv(struct fid_ep *ep, const struct iovec *iov,
++			       void **desc, size_t count, fi_addr_t dest_addr,
++			       void *context)
++{
++	return fi_sendv(gprov_to_backend_ep(ep), iov, desc, count, dest_addr,
++			context);
++}
++
++static ssize_t gprov_msg_sendmsg(struct fid_ep *ep, const struct fi_msg *msg,
++				 uint64_t flags)
++{
++	return fi_sendmsg(gprov_to_backend_ep(ep), msg, flags);
++}
++
++static ssize_t gprov_msg_inject(struct fid_ep *ep, const void *buf, size_t len,
++				fi_addr_t dest_addr)
++{
++	return fi_inject(gprov_to_backend_ep(ep), buf, len, dest_addr);
++}
++
++static ssize_t gprov_msg_senddata(struct fid_ep *ep, const void *buf,
++				  size_t len, void *desc, uint64_t data,
++				  fi_addr_t dest_addr, void *context)
++{
++	return fi_senddata(gprov_to_backend_ep(ep), buf, len, desc, data,
++			   dest_addr, context);
++}
++
++static ssize_t gprov_msg_injectdata(struct fid_ep *ep, const void *buf,
++				    size_t len, uint64_t data,
++				    fi_addr_t dest_addr)
++{
++	return fi_injectdata(gprov_to_backend_ep(ep), buf, len, data,
++			     dest_addr);
++}
++
++static struct fi_ops_msg gprov_msg_ops = {
++	.size = sizeof(struct fi_ops_msg),
++	.recv = gprov_msg_recv,
++	.recvv = gprov_msg_recvv,
++	.recvmsg = gprov_msg_recvmsg,
++	.send = gprov_msg_send,
++	.sendv = gprov_msg_sendv,
++	.sendmsg = gprov_msg_sendmsg,
++	.inject = gprov_msg_inject,
++	.senddata = gprov_msg_senddata,
++	.injectdata = gprov_msg_injectdata,
++};
++
++/* TAGGED OPS */
++static ssize_t gprov_tagged_recv(struct fid_ep *ep, void *buf, size_t len,
++				 void *desc, fi_addr_t src_addr, uint64_t tag,
++				 uint64_t ignore, void *context)
++{
++	return fi_trecv(gprov_to_backend_ep(ep), buf, len, desc, src_addr, tag,
++			ignore, context);
++}
++
++static ssize_t gprov_tagged_recvv(struct fid_ep *ep, const struct iovec *iov,
++				  void **desc, size_t count, fi_addr_t src_addr,
++				  uint64_t tag, uint64_t ignore, void *context)
++{
++	return fi_trecvv(gprov_to_backend_ep(ep), iov, desc, count, src_addr,
++			 tag, ignore, context);
++}
++
++static ssize_t gprov_tagged_recvmsg(struct fid_ep *ep,
++				    const struct fi_msg_tagged *msg,
++				    uint64_t flags)
++{
++	return fi_trecvmsg(gprov_to_backend_ep(ep), msg, flags);
++}
++
++static ssize_t gprov_tagged_send(struct fid_ep *ep, const void *buf, size_t len,
++				 void *desc, fi_addr_t dest_addr, uint64_t tag,
++				 void *context)
++{
++	return fi_tsend(gprov_to_backend_ep(ep), buf, len, desc, dest_addr, tag,
++			context);
++}
++
++static ssize_t gprov_tagged_sendv(struct fid_ep *ep, const struct iovec *iov,
++				  void **desc, size_t count,
++				  fi_addr_t dest_addr, uint64_t tag,
++				  void *context)
++{
++	return fi_tsendv(gprov_to_backend_ep(ep), iov, desc, count, dest_addr,
++			 tag, context);
++}
++
++static ssize_t gprov_tagged_sendmsg(struct fid_ep *ep,
++				    const struct fi_msg_tagged *msg,
++				    uint64_t flags)
++{
++	return fi_tsendmsg(gprov_to_backend_ep(ep), msg, flags);
++}
++
++static ssize_t gprov_tagged_inject(struct fid_ep *ep, const void *buf,
++				   size_t len, fi_addr_t dest_addr,
++				   uint64_t tag)
++{
++	return fi_tinject(gprov_to_backend_ep(ep), buf, len, dest_addr, tag);
++}
++
++static ssize_t gprov_tagged_senddata(struct fid_ep *ep, const void *buf,
++				     size_t len, void *desc, uint64_t data,
++				     fi_addr_t dest_addr, uint64_t tag,
++				     void *context)
++{
++	return fi_tsenddata(gprov_to_backend_ep(ep), buf, len, desc, data,
++			    dest_addr, tag, context);
++}
++
++static ssize_t gprov_tagged_injectdata(struct fid_ep *ep, const void *buf,
++				       size_t len, uint64_t data,
++				       fi_addr_t dest_addr, uint64_t tag)
++{
++	return fi_tinjectdata(gprov_to_backend_ep(ep), buf, len, data,
++			      dest_addr, tag);
++}
++
++static struct fi_ops_tagged gprov_tagged_ops = {
++	.size = sizeof(struct fi_ops_tagged),
++	.recv = gprov_tagged_recv,
++	.recvv = gprov_tagged_recvv,
++	.recvmsg = gprov_tagged_recvmsg,
++	.send = gprov_tagged_send,
++	.sendv = gprov_tagged_sendv,
++	.sendmsg = gprov_tagged_sendmsg,
++	.inject = gprov_tagged_inject,
++	.senddata = gprov_tagged_senddata,
++	.injectdata = gprov_tagged_injectdata,
++};
++
++/* RMA OPS */
++static ssize_t gprov_rma_read(struct fid_ep *ep, void *buf, size_t len,
++			      void *desc, fi_addr_t src_addr, uint64_t addr,
++			      uint64_t key, void *context)
++{
++	return fi_read(gprov_to_backend_ep(ep), buf, len, desc, src_addr, addr,
++		       key, context);
++}
++
++static ssize_t gprov_rma_readv(struct fid_ep *ep, const struct iovec *iov,
++			       void **desc, size_t count, fi_addr_t src_addr,
++			       uint64_t addr, uint64_t key, void *context)
++{
++	return fi_readv(gprov_to_backend_ep(ep), iov, desc, count, src_addr,
++			addr, key, context);
++}
++
++static ssize_t gprov_rma_readmsg(struct fid_ep *ep,
++				 const struct fi_msg_rma *msg, uint64_t flags)
++{
++	return fi_readmsg(gprov_to_backend_ep(ep), msg, flags);
++}
++
++static ssize_t gprov_rma_write(struct fid_ep *ep, const void *buf, size_t len,
++			       void *desc, fi_addr_t dest_addr, uint64_t addr,
++			       uint64_t key, void *context)
++{
++	return fi_write(gprov_to_backend_ep(ep), buf, len, desc, dest_addr,
++			addr, key, context);
++}
++
++static ssize_t gprov_rma_writev(struct fid_ep *ep, const struct iovec *iov,
++				void **desc, size_t count, fi_addr_t dest_addr,
++				uint64_t addr, uint64_t key, void *context)
++{
++	return fi_writev(gprov_to_backend_ep(ep), iov, desc, count, dest_addr,
++			 addr, key, context);
++}
++
++static ssize_t gprov_rma_writemsg(struct fid_ep *ep,
++				  const struct fi_msg_rma *msg, uint64_t flags)
++{
++	return fi_writemsg(gprov_to_backend_ep(ep), msg, flags);
++}
++
++static ssize_t gprov_rma_inject(struct fid_ep *ep, const void *buf, size_t len,
++				fi_addr_t dest_addr, uint64_t addr,
++				uint64_t key)
++{
++	return fi_inject_write(gprov_to_backend_ep(ep), buf, len, dest_addr,
++			       addr, key);
++}
++
++static ssize_t gprov_rma_writedata(struct fid_ep *ep, const void *buf,
++				   size_t len, void *desc, uint64_t data,
++				   fi_addr_t dest_addr, uint64_t addr,
++				   uint64_t key, void *context)
++{
++	return fi_writedata(gprov_to_backend_ep(ep), buf, len, desc, data,
++			    dest_addr, addr, key, context);
++}
++
++static ssize_t gprov_rma_injectdata(struct fid_ep *ep, const void *buf,
++				    size_t len, uint64_t data,
++				    fi_addr_t dest_addr, uint64_t addr,
++				    uint64_t key)
++{
++	return fi_inject_writedata(gprov_to_backend_ep(ep), buf, len, data,
++				   dest_addr, addr, key);
++}
++
++static struct fi_ops_rma gprov_rma_ops = {
++	.size = sizeof(struct fi_ops_rma),
++	.read = gprov_rma_read,
++	.readv = gprov_rma_readv,
++	.readmsg = gprov_rma_readmsg,
++	.write = gprov_rma_write,
++	.writev = gprov_rma_writev,
++	.writemsg = gprov_rma_writemsg,
++	.inject = gprov_rma_inject,
++	.writedata = gprov_rma_writedata,
++	.injectdata = gprov_rma_injectdata,
++};
++
++/* ATOMIC OPS */
++static ssize_t gprov_atomic_write(struct fid_ep *ep, const void *buf,
++				  size_t count, void *desc, fi_addr_t dest_addr,
++				  uint64_t addr, uint64_t key,
++				  enum fi_datatype datatype, enum fi_op op,
++				  void *context)
++{
++	return fi_atomic(gprov_to_backend_ep(ep), buf, count, desc, dest_addr,
++			 addr, key, datatype, op, context);
++}
++
++static ssize_t gprov_atomic_writev(struct fid_ep *ep, const struct fi_ioc *iov,
++				   void **desc, size_t count,
++				   fi_addr_t dest_addr, uint64_t addr,
++				   uint64_t key, enum fi_datatype datatype,
++				   enum fi_op op, void *context)
++{
++	return fi_atomicv(gprov_to_backend_ep(ep), iov, desc, count, dest_addr,
++			  addr, key, datatype, op, context);
++}
++
++static ssize_t gprov_atomic_writemsg(struct fid_ep *ep,
++				     const struct fi_msg_atomic *msg,
++				     uint64_t flags)
++{
++	return fi_atomicmsg(gprov_to_backend_ep(ep), msg, flags);
++}
++
++static ssize_t gprov_atomic_inject(struct fid_ep *ep, const void *buf,
++				   size_t count, fi_addr_t dest_addr,
++				   uint64_t addr, uint64_t key,
++				   enum fi_datatype datatype, enum fi_op op)
++{
++	return fi_inject_atomic(gprov_to_backend_ep(ep), buf, count, dest_addr,
++				addr, key, datatype, op);
++}
++
++static ssize_t gprov_atomic_readwrite(struct fid_ep *ep, const void *buf,
++				      size_t count, void *desc, void *result,
++				      void *result_desc, fi_addr_t dest_addr,
++				      uint64_t addr, uint64_t key,
++				      enum fi_datatype datatype, enum fi_op op,
++				      void *context)
++{
++	return fi_fetch_atomic(gprov_to_backend_ep(ep), buf, count, desc,
++			       result, result_desc, dest_addr, addr, key,
++			       datatype, op, context);
++}
++
++static ssize_t gprov_atomic_readwritev(struct fid_ep *ep,
++				       const struct fi_ioc *iov, void **desc,
++				       size_t count, struct fi_ioc *resultv,
++				       void **result_desc, size_t result_count,
++				       fi_addr_t dest_addr, uint64_t addr,
++				       uint64_t key, enum fi_datatype datatype,
++				       enum fi_op op, void *context)
++{
++	return fi_fetch_atomicv(gprov_to_backend_ep(ep), iov, desc, count,
++				resultv, result_desc, result_count, dest_addr,
++				addr, key, datatype, op, context);
++}
++
++static ssize_t gprov_atomic_readwritemsg(struct fid_ep *ep,
++					 const struct fi_msg_atomic *msg,
++					 struct fi_ioc *resultv,
++					 void **result_desc,
++					 size_t result_count, uint64_t flags)
++{
++	return fi_fetch_atomicmsg(gprov_to_backend_ep(ep), msg, resultv,
++				  result_desc, result_count, flags);
++}
++
++static ssize_t gprov_atomic_compwrite(struct fid_ep *ep, const void *buf,
++				      size_t count, void *desc,
++				      const void *compare, void *compare_desc,
++				      void *result, void *result_desc,
++				      fi_addr_t dest_addr, uint64_t addr,
++				      uint64_t key, enum fi_datatype datatype,
++				      enum fi_op op, void *context)
++{
++	return fi_compare_atomic(gprov_to_backend_ep(ep), buf, count, desc,
++				 compare, compare_desc, result, result_desc,
++				 dest_addr, addr, key, datatype, op, context);
++}
++
++static ssize_t gprov_atomic_compwritev(
++	struct fid_ep *ep, const struct fi_ioc *iov, void **desc, size_t count,
++	const struct fi_ioc *comparev, void **compare_desc,
++	size_t compare_count, struct fi_ioc *resultv, void **result_desc,
++	size_t result_count, fi_addr_t dest_addr, uint64_t addr, uint64_t key,
++	enum fi_datatype datatype, enum fi_op op, void *context)
++{
++	return fi_compare_atomicv(gprov_to_backend_ep(ep), iov, desc, count,
++				  comparev, compare_desc, compare_count,
++				  resultv, result_desc, result_count, dest_addr,
++				  addr, key, datatype, op, context);
++}
++
++static ssize_t
++gprov_atomic_compwritemsg(struct fid_ep *ep, const struct fi_msg_atomic *msg,
++			  const struct fi_ioc *comparev, void **compare_desc,
++			  size_t compare_count, struct fi_ioc *resultv,
++			  void **result_desc, size_t result_count,
++			  uint64_t flags)
++{
++	return fi_compare_atomicmsg(gprov_to_backend_ep(ep), msg, comparev,
++				    compare_desc, compare_count, resultv,
++				    result_desc, result_count, flags);
++}
++
++static int gprov_atomic_writevalid(struct fid_ep *ep, enum fi_datatype datatype,
++				   enum fi_op op, size_t *count)
++{
++	return fi_atomicvalid(gprov_to_backend_ep(ep), datatype, op, count);
++}
++
++static int gprov_atomic_readwritevalid(struct fid_ep *ep,
++				       enum fi_datatype datatype, enum fi_op op,
++				       size_t *count)
++{
++	return fi_fetch_atomicvalid(gprov_to_backend_ep(ep), datatype, op,
++				    count);
++}
++
++static int gprov_atomic_compwritevalid(struct fid_ep *ep,
++				       enum fi_datatype datatype, enum fi_op op,
++				       size_t *count)
++{
++	return fi_compare_atomicvalid(gprov_to_backend_ep(ep), datatype, op,
++				      count);
++}
++
++static struct fi_ops_atomic gprov_atomic_ops = {
++	.size = sizeof(struct fi_ops_atomic),
++	.write = gprov_atomic_write,
++	.writev = gprov_atomic_writev,
++	.writemsg = gprov_atomic_writemsg,
++	.inject = gprov_atomic_inject,
++	.readwrite = gprov_atomic_readwrite,
++	.readwritev = gprov_atomic_readwritev,
++	.readwritemsg = gprov_atomic_readwritemsg,
++	.compwrite = gprov_atomic_compwrite,
++	.compwritev = gprov_atomic_compwritev,
++	.compwritemsg = gprov_atomic_compwritemsg,
++	.writevalid = gprov_atomic_writevalid,
++	.readwritevalid = gprov_atomic_readwritevalid,
++	.compwritevalid = gprov_atomic_compwritevalid,
++};
++
++/* CM OPS */
++static int gprov_cm_setname(fid_t fid, void *addr, size_t addrlen)
++{
++	return fi_setname(gprov_to_backend_fid(fid), addr, addrlen);
++}
++
++static int gprov_cm_getname(fid_t fid, void *addr, size_t *addrlen)
++{
++	return fi_getname(gprov_to_backend_fid(fid), addr, addrlen);
++}
++
++static int gprov_cm_getpeer(struct fid_ep *ep, void *addr, size_t *addrlen)
++{
++	return fi_getpeer(gprov_to_backend_ep(ep), addr, addrlen);
++}
++
++static int gprov_cm_connect(struct fid_ep *ep, const void *addr,
++			    const void *param, size_t paramlen)
++{
++	return fi_connect(gprov_to_backend_ep(ep), addr, param, paramlen);
++}
++
++static int gprov_cm_listen(struct fid_pep *pep)
++{
++	return fi_listen(container_of(pep, struct gprov_pep, pep)->backend_pep);
++}
++
++static int gprov_cm_accept(struct fid_ep *ep, const void *param,
++			   size_t paramlen)
++{
++	return fi_accept(gprov_to_backend_ep(ep), param, paramlen);
++}
++
++static int gprov_cm_reject(struct fid_pep *pep, fid_t handle, const void *param,
++			   size_t paramlen)
++{
++	return fi_reject(container_of(pep, struct gprov_pep, pep)->backend_pep,
++			 handle, param, paramlen);
++}
++
++static int gprov_cm_shutdown(struct fid_ep *ep, uint64_t flags)
++{
++	return fi_shutdown(gprov_to_backend_ep(ep), flags);
++}
++
++static int gprov_cm_join(struct fid_ep *ep, const void *addr, uint64_t flags,
++			 struct fid_mc **mc, void *context)
++{
++	return fi_join(gprov_to_backend_ep(ep), addr, flags, mc, context);
++}
++
++static struct fi_ops_cm gprov_cm_ops = {
++	.size = sizeof(struct fi_ops_cm),
++	.setname = gprov_cm_setname,
++	.getname = gprov_cm_getname,
++	.getpeer = gprov_cm_getpeer,
++	.connect = gprov_cm_connect,
++	.listen = gprov_cm_listen,
++	.accept = gprov_cm_accept,
++	.reject = gprov_cm_reject,
++	.shutdown = gprov_cm_shutdown,
++	.join = gprov_cm_join,
++};
++
++int gprov_ep_open(struct fid_domain *domain, struct fi_info *info,
++		  struct fid_ep **ep, void *context)
++{
++	struct gprov_domain *gprov_dom =
++		container_of(domain, struct gprov_domain, domain);
++	struct gprov_ep *gprov_ep;
++	struct fi_info *backend_info = NULL;
++	int ret;
++
++	gprov_ep = calloc(1, sizeof(*gprov_ep));
++	if (!gprov_ep)
++		return -FI_ENOMEM;
++
++	gprov_ep->domain = gprov_dom;
++	gprov_ep->ep.fid.fclass = FI_CLASS_EP;
++	gprov_ep->ep.fid.context = context;
++	gprov_ep->ep.fid.ops = &gprov_ep_fi_ops;
++	gprov_ep->ep.ops = &gprov_ep_ops;
++	gprov_ep->ep.msg = &gprov_msg_ops;
++	gprov_ep->ep.tagged = &gprov_tagged_ops;
++	gprov_ep->ep.rma = &gprov_rma_ops;
++	gprov_ep->ep.atomic = &gprov_atomic_ops;
++	gprov_ep->ep.cm = &gprov_cm_ops;
++
++	if (info) {
++		backend_info = fi_dupinfo(info);
++		if (backend_info && backend_info->fabric_attr) {
++			free(backend_info->fabric_attr->prov_name);
++			backend_info->fabric_attr->prov_name =
++				strdup(gprov_active_backend);
++		}
++	}
++
++	ret = fi_endpoint(gprov_dom->backend_domain,
++			  backend_info ? backend_info : info,
++			  &gprov_ep->backend_ep, context);
++	if (backend_info)
++		fi_freeinfo(backend_info);
++
++	if (ret) {
++		free(gprov_ep);
++		return ret;
++	}
++
++	*ep = &gprov_ep->ep;
++	return FI_SUCCESS;
++}
++
++GPROV_DEFINE_FID_OPS(pep, gprov_pep, pep, backend_pep)
++
++int gprov_pep_open(struct fid_fabric *fabric, struct fi_info *info,
++		   struct fid_pep **pep, void *context)
++{
++	struct gprov_fabric *gprov_fab =
++		container_of(fabric, struct gprov_fabric, fabric);
++	struct gprov_pep *gprov_pep;
++	struct fi_info *backend_info = NULL;
++	int ret;
++
++	gprov_pep = calloc(1, sizeof(*gprov_pep));
++	if (!gprov_pep)
++		return -FI_ENOMEM;
++
++	gprov_pep->fabric = gprov_fab;
++	gprov_pep->pep.fid.fclass = FI_CLASS_PEP;
++	gprov_pep->pep.fid.context = context;
++	gprov_pep->pep.fid.ops = &gprov_pep_fi_ops;
++	gprov_pep->pep.ops = &gprov_ep_ops;
++	gprov_pep->pep.cm = &gprov_cm_ops;
++
++	if (info) {
++		backend_info = fi_dupinfo(info);
++		if (backend_info && backend_info->fabric_attr) {
++			free(backend_info->fabric_attr->prov_name);
++			backend_info->fabric_attr->prov_name =
++				strdup(gprov_active_backend);
++		}
++	}
++
++	ret = fi_passive_ep(gprov_fab->backend_fabric,
++			    backend_info ? backend_info : info,
++			    &gprov_pep->backend_pep, context);
++	if (backend_info)
++		fi_freeinfo(backend_info);
++
++	if (ret) {
++		free(gprov_pep);
++		return ret;
++	}
++
++	*pep = &gprov_pep->pep;
++	return FI_SUCCESS;
++}
+diff --git a/prov/gprov/src/gprov_eq.c b/prov/gprov/src/gprov_eq.c
+new file mode 100644
+index 0000000..ca993da
+--- /dev/null
++++ b/prov/gprov/src/gprov_eq.c
+@@ -0,0 +1,80 @@
++#include "gprov.h"
++#include <rdma/fi_eq.h>
++
++GPROV_DEFINE_FID_OPS(eq, gprov_eq, eq, backend_eq)
++
++static inline struct fid_eq *gprov_to_backend_eq(struct fid_eq *eq)
++{
++	return container_of(eq, struct gprov_eq, eq)->backend_eq;
++}
++
++static ssize_t gprov_eq_read(struct fid_eq *eq, uint32_t *event, void *buf,
++			     size_t len, uint64_t flags)
++{
++	return fi_eq_read(gprov_to_backend_eq(eq), event, buf, len, flags);
++}
++
++static ssize_t gprov_eq_sread(struct fid_eq *eq, uint32_t *event, void *buf,
++			      size_t len, int timeout, uint64_t flags)
++{
++	return fi_eq_sread(gprov_to_backend_eq(eq), event, buf, len, timeout,
++			   flags);
++}
++
++static ssize_t gprov_eq_write(struct fid_eq *eq, uint32_t event,
++			      const void *buf, size_t len, uint64_t flags)
++{
++	return fi_eq_write(gprov_to_backend_eq(eq), event, buf, len, flags);
++}
++
++static ssize_t gprov_eq_readerr(struct fid_eq *eq, struct fi_eq_err_entry *buf,
++				uint64_t flags)
++{
++	return fi_eq_readerr(gprov_to_backend_eq(eq), buf, flags);
++}
++
++static const char *gprov_eq_strerror(struct fid_eq *eq, int prov_errno,
++				     const void *err_data, char *buf,
++				     size_t len)
++{
++	return fi_eq_strerror(gprov_to_backend_eq(eq), prov_errno, err_data,
++			      buf, len);
++}
++
++static struct fi_ops_eq gprov_eq_ops = {
++	.size = sizeof(struct fi_ops_eq),
++	.read = gprov_eq_read,
++	.sread = gprov_eq_sread,
++	.write = gprov_eq_write,
++	.readerr = gprov_eq_readerr,
++	.strerror = gprov_eq_strerror,
++};
++
++int gprov_eq_open(struct fid_fabric *fabric, struct fi_eq_attr *attr,
++		  struct fid_eq **eq, void *context)
++{
++	struct gprov_fabric *gprov_fab =
++		container_of(fabric, struct gprov_fabric, fabric);
++	struct gprov_eq *gprov_eq;
++	int ret;
++
++	gprov_eq = calloc(1, sizeof(*gprov_eq));
++	if (!gprov_eq)
++		return -FI_ENOMEM;
++
++	gprov_eq->fabric = gprov_fab;
++	gprov_eq->eq.fid.fclass = FI_CLASS_EQ;
++	gprov_eq->eq.fid.context = context;
++	gprov_eq->eq.fid.ops = &gprov_eq_fi_ops;
++	gprov_eq->eq.ops = &gprov_eq_ops;
++
++	ret = fi_eq_open(gprov_fab->backend_fabric, attr, &gprov_eq->backend_eq,
++			 context);
++	if (ret) {
++		free(gprov_eq);
++		return ret;
++	}
++
++	*eq = &gprov_eq->eq;
++	return FI_SUCCESS;
++}
+diff --git a/prov/gprov/src/gprov_fabric.c b/prov/gprov/src/gprov_fabric.c
+new file mode 100644
+index 0000000..bb3473f
+--- /dev/null
++++ b/prov/gprov/src/gprov_fabric.c
+@@ -0,0 +1,113 @@
++#include "gprov.h"
++#include <ofi_enosys.h>
++
++struct fid *gprov_to_backend_fid(const struct fid *fid)
++{
++	if (!fid)
++		return NULL;
++
++	switch (fid->fclass) {
++	case FI_CLASS_FABRIC:
++		return &container_of(fid, struct gprov_fabric, fabric.fid)
++				->backend_fabric->fid;
++	case FI_CLASS_DOMAIN:
++		return &container_of(fid, struct gprov_domain, domain.fid)
++				->backend_domain->fid;
++	case FI_CLASS_EQ:
++		return &container_of(fid, struct gprov_eq, eq.fid)
++				->backend_eq->fid;
++	case FI_CLASS_MR:
++		return &container_of(fid, struct gprov_mr, mr.fid)
++				->backend_mr->fid;
++	case FI_CLASS_PEP:
++		return &container_of(fid, struct gprov_pep, pep.fid)
++				->backend_pep->fid;
++	case FI_CLASS_EP:
++	case FI_CLASS_RX_CTX:
++	case FI_CLASS_TX_CTX:
++	case FI_CLASS_SRX_CTX:
++	case FI_CLASS_STX_CTX:
++	case FI_CLASS_SEP:
++		return &container_of(fid, struct gprov_ep, ep.fid)
++				->backend_ep->fid;
++	default:
++		return (struct fid *) fid;
++	}
++}
++
++int gprov_bind(struct fid *fid, struct fid *bfid, uint64_t flags)
++{
++	struct fid *backend_fid = gprov_to_backend_fid(fid);
++	struct fid *backend_bfid = gprov_to_backend_fid(bfid);
++
++	if (!backend_fid || !backend_bfid || !backend_fid->ops ||
++	    !backend_fid->ops->bind)
++		return -FI_EINVAL;
++
++	return backend_fid->ops->bind(backend_fid, backend_bfid, flags);
++}
++
++int gprov_control(struct fid *fid, int command, void *arg)
++{
++	struct fid *backend_fid = gprov_to_backend_fid(fid);
++
++	if (!backend_fid || !backend_fid->ops || !backend_fid->ops->control)
++		return -FI_EINVAL;
++
++	return backend_fid->ops->control(backend_fid, command, arg);
++}
++
++GPROV_DEFINE_FID_OPS(fabric, gprov_fabric, fabric, backend_fabric)
++
++static int gprov_fabric_wait_open(struct fid_fabric *fabric,
++				  struct fi_wait_attr *attr,
++				  struct fid_wait **waitset)
++{
++	struct gprov_fabric *gprov_fab =
++		container_of(fabric, struct gprov_fabric, fabric);
++	return gprov_fab->backend_fabric->ops->wait_open(
++		gprov_fab->backend_fabric, attr, waitset);
++}
++
++static struct fi_ops_fabric gprov_fabric_ops = {
++	.size = sizeof(struct fi_ops_fabric),
++	.domain = gprov_domain_open,
++	.passive_ep = gprov_pep_open,
++	.eq_open = gprov_eq_open,
++	.wait_open = gprov_fabric_wait_open,
++	.trywait = fi_no_trywait,
++};
++
++int gprov_fabric_open(struct fi_fabric_attr *attr, struct fid_fabric **fabric,
++		      void *context)
++{
++	struct gprov_fabric *gprov_fab;
++	struct fi_fabric_attr backend_attr;
++	int ret;
++
++	gprov_fab = calloc(1, sizeof(*gprov_fab));
++	if (!gprov_fab)
++		return -FI_ENOMEM;
++
++	gprov_fab->fabric.fid.fclass = FI_CLASS_FABRIC;
++	gprov_fab->fabric.fid.context = context;
++	gprov_fab->fabric.fid.ops = &gprov_fabric_fi_ops;
++	gprov_fab->fabric.ops = &gprov_fabric_ops;
++
++	if (attr) {
++		backend_attr = *attr;
++		backend_attr.prov_name = gprov_active_backend;
++		ret = fi_fabric(&backend_attr, &gprov_fab->backend_fabric,
++				context);
++	} else {
++		ret = fi_fabric(attr, &gprov_fab->backend_fabric, context);
++	}
++
++	if (ret) {
++		free(gprov_fab);
++		return ret;
++	}
++
++	*fabric = &gprov_fab->fabric;
++	return FI_SUCCESS;
++}
+diff --git a/prov/gprov/src/gprov_init.c b/prov/gprov/src/gprov_init.c
+new file mode 100644
+index 0000000..6d2e551
+--- /dev/null
++++ b/prov/gprov/src/gprov_init.c
+@@ -0,0 +1,529 @@
++/*
++ * Copyright (c) 2026 Google LLC. All rights reserved.
++ *
++ * This software is available to you under a choice of one of two
++ * licenses.  You may choose to be licensed under the terms of the GNU
++ * General Public License (GPL) Version 2, available from the file
++ * COPYING in the main directory of this source tree, or the
++ * BSD license below:
++ *
++ *     Redistribution and use in source and binary forms, with or
++ *     without modification, are permitted provided that the following
++ *     conditions are met:
++ *
++ *      - Redistributions of source code must retain the above
++ *        copyright notice, this list of conditions and the following
++ *        disclaimer.
++ *
++ *      - Redistributions in binary form must reproduce the above
++ *        copyright notice, this list of conditions and the following
++ *        disclaimer in the documentation and/or other materials
++ *        provided with the distribution.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
++ * EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
++ * MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
++ * NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS
++ * BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN
++ * ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
++ * CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
++ * SOFTWARE.
++ */
++
++#include "gprov.h"
++#include "gprov_tuning.h"
++#include <ctype.h>
++#include <errno.h>
++#include <inttypes.h>
++#include <ofi_prov.h>
++#include <ofi_str.h>
++#include <unistd.h>
++
++char gprov_active_backend[64] = "psm3";
++extern struct fi_provider gprov_prov;
++
++static uint32_t gprov_surviving_mask = GPROV_MASK_ALL;
++static bool gprov_skip_env_injection = false;
++
++bool gprov_is_env_injection_skipped(void)
++{
++	return gprov_skip_env_injection;
++}
++
++/*
++ * Evaluates a single positive provider specification in FI_PROVIDER
++ * (strict bottom-up core;util layering, no ';^' exclusions).
++ */
++static uint32_t gprov_parse_env_single_spec(const char *spec)
++{
++	size_t count = 0;
++	char **tokens;
++	uint32_t pos_mask = 0;
++
++	if (!spec || *spec == '\0')
++		return 0;
++
++	tokens = ofi_split_and_alloc(spec, ";", &count);
++	if (!tokens || count == 0) {
++		ofi_free_string_array(tokens);
++		return 0;
++	}
++
++	if (count == 1) {
++		if (!strcasecmp(tokens[0], "gprov"))
++			pos_mask = GPROV_MASK_ALL;
++	} else if (count == 2) {
++		if (!strcasecmp(tokens[0], "psm3") &&
++		    !strcasecmp(tokens[1], "gprov"))
++			pos_mask = GPROV_MASK_PSM3;
++	} else if (count == 3) {
++		if (!strcasecmp(tokens[0], "verbs") &&
++		    !strcasecmp(tokens[1], "ofi_rxm") &&
++		    !strcasecmp(tokens[2], "gprov"))
++			pos_mask = GPROV_MASK_RXM;
++	}
++
++	ofi_free_string_array(tokens);
++	return pos_mask;
++}
++
++/*
++ * Parses an FI_PROVIDER filter string (comma-separated list with optional
++ * single leading '^' negation, matching ofi_create_filter) into a 2-bit
++ * gprov backend bitmask (GPROV_MASK_PSM3 | GPROV_MASK_RXM).
++ */
++uint32_t gprov_parse_env_filter_mask(const char *filter)
++{
++	size_t count = 0;
++	char **items;
++	uint32_t mask;
++
++	if (!filter || *filter == '\0')
++		return GPROV_MASK_ALL;
++
++	if (filter[0] == '^') {
++		mask = GPROV_MASK_ALL;
++		items = ofi_split_and_alloc(filter + 1, ",", &count);
++		if (!items)
++			return GPROV_MASK_ALL;
++
++		for (size_t i = 0; i < count; i++) {
++			const char *tok = items[i];
++
++			if (*tok == '^')
++				tok++;
++			if (!strcasecmp(tok, "gprov")) {
++				mask = 0;
++			} else if (!strcasecmp(tok, "psm3") ||
++				   !strcasecmp(tok, "psm3;gprov")) {
++				mask &= ~GPROV_MASK_PSM3;
++			} else if (!strcasecmp(tok, "verbs") ||
++				   !strcasecmp(tok, "ofi_rxm") ||
++				   !strcasecmp(tok, "verbs;ofi_rxm") ||
++				   !strcasecmp(tok, "verbs;ofi_rxm;gprov")) {
++				mask &= ~GPROV_MASK_RXM;
++			}
++		}
++		ofi_free_string_array(items);
++		return mask;
++	}
++
++	mask = 0;
++	items = ofi_split_and_alloc(filter, ",", &count);
++	if (!items)
++		return 0;
++
++	for (size_t i = 0; i < count; i++)
++		mask |= gprov_parse_env_single_spec(items[i]);
++
++	ofi_free_string_array(items);
++	return mask;
++}
++
++/*
++ * Parses a hints->fabric_attr->prov_name string (from I_MPI_OFI_PROVIDER,
++ * CLI -p/--provider, or fi_getinfo hints, matching ofi_layering_ok) into a
++ * 2-bit gprov backend bitmask (GPROV_MASK_PSM3 | GPROV_MASK_RXM).
++ */
++uint32_t gprov_parse_hint_mask(const char *hint)
++{
++	size_t count = 0;
++	char **tokens;
++	uint32_t pos_mask = 0;
++	ssize_t i;
++	size_t pos_cnt;
++
++	if (!hint || *hint == '\0')
++		return GPROV_MASK_ALL;
++
++	/* fi_getinfo() only splits hints->fabric_attr->prov_name on ';' */
++	if (strchr(hint, ',') != NULL)
++		return 0;
++
++	tokens = ofi_split_and_alloc(hint, ";", &count);
++	if (!tokens || count == 0) {
++		ofi_free_string_array(tokens);
++		return 0;
++	}
++
++	/* Excluded providers ('^') must be at the end, as in ofi_layering_ok */
++	for (i = (ssize_t) count - 1; i >= 0; i--) {
++		if (tokens[i][0] != '^')
++			break;
++		if (!strcasecmp(&tokens[i][1], "gprov")) {
++			ofi_free_string_array(tokens);
++			return 0;
++		}
++	}
++
++	pos_cnt = (size_t) (i + 1);
++	if (pos_cnt == 0) {
++		pos_mask = GPROV_MASK_ALL;
++	} else if (pos_cnt == 1) {
++		if (!strcasecmp(tokens[0], "gprov"))
++			pos_mask = GPROV_MASK_ALL;
++	} else if (pos_cnt == 2) {
++		if (!strcasecmp(tokens[0], "psm3") &&
++		    !strcasecmp(tokens[1], "gprov"))
++			pos_mask = GPROV_MASK_PSM3;
++	} else if (pos_cnt == 3) {
++		if (!strcasecmp(tokens[0], "verbs") &&
++		    !strcasecmp(tokens[1], "ofi_rxm") &&
++		    !strcasecmp(tokens[2], "gprov"))
++			pos_mask = GPROV_MASK_RXM;
++	}
++
++	ofi_free_string_array(tokens);
++	return pos_mask;
++}
++
++/*
++ * Extracts -p / --provider from argv exclusively for Libfabric fi_* binaries
++ * without mutating getopt state.
++ */
++static const char *gprov_get_cli_prov(int argc, char **argv)
++{
++	const char *prog, *slash;
++	const char *prov = NULL;
++
++	if (argc <= 1 || !argv || !argv[0])
++		return NULL;
++
++	slash = strrchr(argv[0], '/');
++	prog = slash ? slash + 1 : argv[0];
++
++	if (strncmp(prog, "fi_", 3) != 0 && strncmp(prog, "lt-fi_", 6) != 0)
++		return NULL;
++
++	for (int i = 1; i < argc && argv[i]; i++) {
++		if (strcmp(argv[i], "--") == 0)
++			break;
++		if (strcmp(argv[i], "-p") == 0 ||
++		    strcmp(argv[i], "--provider") == 0) {
++			if (i + 1 < argc && argv[i + 1])
++				prov = argv[++i];
++		} else if (strncmp(argv[i], "-p", 2) == 0 &&
++			   argv[i][2] != '\0') {
++			prov = &argv[i][2];
++		} else if (strncmp(argv[i], "--provider=", 11) == 0 &&
++			   argv[i][11] != '\0') {
++			prov = &argv[i][11];
++		}
++	}
++	return prov;
++}
++
++static void gprov_set_fi_provider_for_mask(uint32_t mask)
++{
++	if (mask == GPROV_MASK_ALL)
++		setenv("FI_PROVIDER", "gprov,psm3;gprov,verbs;ofi_rxm;gprov",
++		       1);
++	else if (mask == GPROV_MASK_PSM3)
++		setenv("FI_PROVIDER", "gprov,psm3;gprov", 1);
++	else if (mask == GPROV_MASK_RXM)
++		setenv("FI_PROVIDER", "gprov,verbs;ofi_rxm;gprov", 1);
++}
++
++/*
++ * Evaluates the intersection of FI_PROVIDER, I_MPI_OFI_PROVIDER, and CLI
++ * -p/--provider (for fi_* binaries) before fi_ini() latches prov_filter.
++ * Whenever at least one gprov backend survives in the intersection,
++ * FI_PROVIDER is rewritten to expose exclusively those surviving gprov
++ * backends.
++ */
++static __attribute__((constructor)) void gprov_init_env_filter(int argc,
++							       char **argv)
++{
++	const char *fi_env = getenv("FI_PROVIDER");
++	const char *impi_env = getenv("I_MPI_OFI_PROVIDER");
++	const char *cli_prov = gprov_get_cli_prov(argc, argv);
++	uint32_t fi_mask = gprov_parse_env_filter_mask(fi_env);
++	uint32_t impi_mask = gprov_parse_hint_mask(impi_env);
++	uint32_t cli_mask = gprov_parse_hint_mask(cli_prov);
++
++	gprov_surviving_mask = fi_mask & impi_mask & cli_mask;
++
++	if (gprov_surviving_mask != 0) {
++		gprov_skip_env_injection = false;
++		gprov_set_fi_provider_for_mask(gprov_surviving_mask);
++	} else {
++		gprov_skip_env_injection = true;
++	}
++}
++
++struct gprov_backend_desc {
++	const char *name;
++	const char *prov_name;
++};
++
++static void gprov_psm3_prepare_hints(struct fi_info *hints)
++{
++	if (hints && hints->ep_attr &&
++	    (hints->ep_attr->type == FI_EP_MSG ||
++	     hints->ep_attr->type == FI_EP_UNSPEC))
++		hints->ep_attr->type = FI_EP_RDM;
++}
++
++static void gprov_rxm_prepare_hints(struct fi_info *hints)
++{
++	if (hints) {
++		if (hints->ep_attr && (hints->ep_attr->type == FI_EP_MSG ||
++				       hints->ep_attr->type == FI_EP_UNSPEC))
++			hints->ep_attr->type = FI_EP_RDM;
++		hints->caps &= ~(FI_ATOMICS | FI_RMA);
++	}
++}
++
++static struct gprov_backend_desc backends[] = {
++	{"psm3", "psm3"},
++	{"rxm", "verbs;ofi_rxm"},
++};
++
++/*
++ * Reads and strictly validates FI_GPROV_MODE.
++ * Returns 1 and writes *mode_out when explicitly set to 0 or 1.
++ * Returns 0 when unset, or when set to an invalid value (after logging WARN).
++ */
++static int gprov_get_mode_override(int *mode_out)
++{
++	const char *env_str = getenv("FI_GPROV_MODE");
++	int mode = GPROV_MODE_AUTO;
++	int ret;
++
++	if (env_str != NULL) {
++		char *endptr = NULL;
++		long val;
++
++		errno = 0;
++		val = strtol(env_str, &endptr, 10);
++		if (errno != 0 || endptr == env_str || *endptr != '\0' ||
++		    (val != GPROV_MODE_RXM && val != GPROV_MODE_PSM3)) {
++			GPROV_WARN("Invalid FI_GPROV_MODE value '%s' "
++				   "(expected 0 or 1). Falling back to "
++				   "auto-selection.",
++				   env_str);
++			return 0;
++		}
++		*mode_out = (int) val;
++		return 1;
++	}
++
++	ret = fi_param_get_int(&gprov_prov, "mode", &mode);
++	if (ret != FI_SUCCESS)
++		return 0;
++
++	if (mode != GPROV_MODE_RXM && mode != GPROV_MODE_PSM3) {
++		GPROV_WARN("Invalid FI_GPROV_MODE value %d (expected 0 or 1). "
++			   "Falling back to auto-selection.",
++			   mode);
++		return 0;
++	}
++
++	*mode_out = mode;
++	return 1;
++}
++
++int gprov_resolve_backend(uint32_t version, const char *node,
++			  const char *service, uint64_t flags,
++			  const struct fi_info *hints, struct fi_info **info)
++{
++	GPROV_LOG("GPROV resolve backend entry.");
++
++	int start_idx = 0;
++	int end_idx = count_of(backends);
++	uint32_t eff_mask = gprov_surviving_mask;
++
++	if (eff_mask == 0)
++		return -FI_ENODATA;
++
++	/* Ensure query targets gprov and intersect with explicit hint if
++	 * present */
++	if (hints && hints->fabric_attr && hints->fabric_attr->prov_name) {
++		const char *name = hints->fabric_attr->prov_name;
++		uint32_t hint_mask = gprov_parse_hint_mask(name);
++
++		eff_mask &= hint_mask;
++		if (eff_mask == 0)
++			return -FI_ENODATA;
++	}
++
++	/* FI_GPROV_MODE overrides with highest priority: 0 -> verbs;rxm, 1 ->
++	 * psm3 */
++	int mode = GPROV_MODE_AUTO;
++	if (gprov_get_mode_override(&mode)) {
++		if (mode == GPROV_MODE_RXM) {
++			if (!(eff_mask & GPROV_MASK_RXM))
++				return -FI_ENODATA;
++			start_idx = 1;
++			end_idx = 2;
++			GPROV_LOG("FI_GPROV_MODE selects verbs;ofi_rxm "
++				  "(mode 0)");
++		} else if (mode == GPROV_MODE_PSM3) {
++			if (!(eff_mask & GPROV_MASK_PSM3))
++				return -FI_ENODATA;
++			start_idx = 0;
++			end_idx = 1;
++			GPROV_LOG("FI_GPROV_MODE selects psm3 (mode 1)");
++		}
++	} else {
++		if (eff_mask == GPROV_MASK_PSM3) {
++			start_idx = 0;
++			end_idx = 1;
++			GPROV_LOG("Filter/hint intersection selects psm3 "
++				  "backend");
++		} else if (eff_mask == GPROV_MASK_RXM) {
++			start_idx = 1;
++			end_idx = 2;
++			GPROV_LOG("Filter/hint intersection selects rxm "
++				  "backend");
++		} else {
++			struct gprov_topology topo;
++			gprov_evaluate_scale_policy(&topo);
++
++			if (topo.auto_selected_mode == GPROV_MODE_RXM) {
++				start_idx = 1;
++				end_idx = 2;
++				GPROV_LOG("Scale-aware auto-selection: "
++					  "launcher=%d, R=%" PRIu64
++					  ", PPN_eff=%" PRIu32
++					  ", CC=%" PRIu64 " < MaxQP=%" PRIu64
++					  " -> Selected verbs;ofi_rxm (mode 0)",
++					  topo.launcher, topo.total_ranks,
++					  topo.ppn_eff,
++					  topo.connection_ceiling, topo.max_qp);
++			} else {
++				start_idx = 0;
++				end_idx = 1;
++				GPROV_LOG("Scale-aware auto-selection: "
++					  "launcher=%d, R=%" PRIu64
++					  ", PPN_eff=%" PRIu32
++					  ", CC=%" PRIu64 " >= MaxQP=%" PRIu64
++					  " -> Selected psm3 (mode 1)",
++					  topo.launcher, topo.total_ranks,
++					  topo.ppn_eff,
++					  topo.connection_ceiling, topo.max_qp);
++			}
++		}
++	}
++
++	struct fi_info *backend_info = NULL;
++	int ret = -FI_ENODEV;
++
++	for (int b = start_idx; b < end_idx; b++) {
++		struct gprov_backend_desc *desc = &backends[b];
++		GPROV_LOG("Probing backend: %s (%s)", desc->name,
++			  desc->prov_name);
++
++		struct fi_info *new_hints =
++			hints ? fi_dupinfo(hints) : fi_allocinfo();
++
++		if (!new_hints) {
++			ret = -FI_ENOMEM;
++			break;
++		}
++
++		if (!hints)
++			new_hints->mode = FI_CONTEXT;
++
++		if (!new_hints->fabric_attr) {
++			new_hints->fabric_attr =
++				calloc(1, sizeof(*new_hints->fabric_attr));
++			if (!new_hints->fabric_attr) {
++				fi_freeinfo(new_hints);
++				ret = -FI_ENOMEM;
++				break;
++			}
++		}
++
++		free(new_hints->fabric_attr->prov_name);
++		new_hints->fabric_attr->prov_name = strdup(desc->prov_name);
++		if (!new_hints->fabric_attr->prov_name) {
++			fi_freeinfo(new_hints);
++			ret = -FI_ENOMEM;
++			break;
++		}
++
++		if (!strcmp(desc->name, "psm3")) {
++			gprov_psm3_prepare_hints(new_hints);
++		} else if (!strcmp(desc->name, "rxm")) {
++			gprov_rxm_prepare_hints(new_hints);
++		}
++
++		backend_info = NULL;
++		ret = fi_getinfo(version, node, service,
++				 flags | OFI_GETINFO_INTERNAL, new_hints,
++				 &backend_info);
++		fi_freeinfo(new_hints);
++
++		if (ret == FI_SUCCESS && backend_info != NULL) {
++			GPROV_LOG("Successfully resolved and locked onto "
++				  "backend: %s",
++				  desc->name);
++			strncpy(gprov_active_backend, desc->prov_name,
++				sizeof(gprov_active_backend) - 1);
++			gprov_active_backend[sizeof(gprov_active_backend) - 1] =
++				0;
++			break;
++		}
++
++		if (backend_info) {
++			fi_freeinfo(backend_info);
++			backend_info = NULL;
++		}
++
++		GPROV_LOG("Backend %s unavailable, trying next...", desc->name);
++	}
++
++	if (ret != FI_SUCCESS || !backend_info)
++		return ret;
++
++	/* Core fabric.c automatically appends ;gprov */
++
++	*info = backend_info;
++	return ret;
++}
++
++struct fi_provider gprov_prov = {
++	.name = "gprov",
++	.version = OFI_VERSION_LATEST,
++	.fi_version = OFI_VERSION_LATEST,
++	.getinfo = gprov_resolve_backend,
++	.fabric = gprov_fabric_open,
++};
++
++GPROV_INI
++{
++	GPROV_LOG("GPROV constructor initialized.");
++	ofi_prov_ctx(&gprov_prov)->disable_layering = true;
++	fi_param_define(&gprov_prov, "mode", FI_PARAM_INT,
++			"Backend selection mode (0=verbs;ofi_rxm, 1=psm3)");
++	fi_param_define(&gprov_prov, "max_qp", FI_PARAM_INT,
++			"Maximum QP threshold for scale-aware provider "
++			"selection (default: 800000)");
++	fi_param_define(
++		&gprov_prov, "arch_cores", FI_PARAM_INT,
++		"Platform architectural core count ceiling (default: 192)");
++	gprov_define_tuning_params();
++	gprov_apply_env_tunings();
++	return &gprov_prov;
++}
+diff --git a/prov/gprov/src/gprov_scale_policy.c b/prov/gprov/src/gprov_scale_policy.c
+new file mode 100644
+index 0000000..374ca6d
+--- /dev/null
++++ b/prov/gprov/src/gprov_scale_policy.c
+@@ -0,0 +1,216 @@
++/*
++ * Copyright (c) 2026 Google LLC. All rights reserved.
++ *
++ * This software is available to you under a choice of one of two
++ * licenses.  You may choose to be licensed under the terms of the GNU
++ * General Public License (GPL) Version 2, available from the file
++ * COPYING in the main directory of this source tree, or the
++ * BSD license below:
++ *
++ *     Redistribution and use in source and binary forms, with or
++ *     without modification, are permitted provided that the following
++ *     conditions are met:
++ *
++ *      - Redistributions of source code must retain the above
++ *        copyright notice, this list of conditions and the following
++ *        disclaimer.
++ *
++ *      - Redistributions in binary form must reproduce the above
++ *        copyright notice, this list of conditions and the following
++ *        disclaimer in the documentation and/or other materials
++ *        provided with the distribution.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
++ * EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
++ * MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
++ * NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS
++ * BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN
++ * ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
++ * CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
++ * SOFTWARE.
++ */
++
++#include "gprov.h"
++#include <ctype.h>
++#include <errno.h>
++#include <inttypes.h>
++#include <ofi_prov.h>
++#include <unistd.h>
++
++/* Policy overcommit ceiling inside the oversubscription-sensitive window */
++#define GPROV_MAX_OVERCOMMIT_FACTOR 2ULL
++
++static bool gprov_parse_u64_env(const char *name, uint64_t *out)
++{
++	const char *s = getenv(name);
++	char *end = NULL;
++	unsigned long long val;
++
++	if (!s)
++		return false;
++	while (isspace((unsigned char) *s))
++		s++;
++	if (!isdigit((unsigned char) *s))
++		return false;
++
++	errno = 0;
++	val = strtoull(s, &end, 10);
++	if (errno != 0)
++		return false;
++
++	while (isspace((unsigned char) *end))
++		end++;
++	if (*end != '\0')
++		return false;
++
++	*out = (uint64_t) val;
++	return true;
++}
++
++static uint64_t gprov_calc_cc(uint64_t total_ranks, uint64_t ppn)
++{
++	uint64_t remote;
++
++	if (ppn == 0 || ppn >= total_ranks)
++		return 0;
++
++	remote = total_ranks - ppn;
++	if (ppn > UINT64_MAX / remote)
++		return UINT64_MAX;
++
++	return ppn * remote;
++}
++
++uint32_t gprov_get_arch_cores(void)
++{
++	int cores = 0;
++	if (fi_param_get_int(&gprov_prov, "arch_cores", &cores) == FI_SUCCESS &&
++	    cores > 0)
++		return (uint32_t) cores;
++
++	long nprocs = ofi_sysconf(_SC_NPROCESSORS_ONLN);
++	if (nprocs > 0)
++		return (uint32_t) nprocs;
++
++	return GPROV_DEFAULT_ARCH_CORES;
++}
++
++uint64_t gprov_get_max_qp_threshold(void)
++{
++	int max_qp = 0;
++	if (fi_param_get_int(&gprov_prov, "max_qp", &max_qp) == FI_SUCCESS &&
++	    max_qp > 0)
++		return (uint64_t) max_qp;
++
++	return GPROV_DEFAULT_MAX_QP;
++}
++
++/*
++ * Computes a cluster-global upper bound on PPN_eff on homogeneous nodes
++ * (zero split-brain). Outside the oversubscription-sensitive window, bounds
++ * PPN by 1x cores; inside the window where cc(1xC) < max_qp <= cc(R/2),
++ * bounds PPN by the 2x overcommit policy cap min(2 * C, floor(R / 2)).
++ */
++static uint32_t gprov_worst_case_ppn(uint64_t ranks, uint64_t max_qp)
++{
++	uint32_t arch_cores = gprov_get_arch_cores();
++	uint64_t p_peak, p_1x, p_eff;
++
++	if (ranks <= 1)
++		return 1;
++
++	/* Global peak of f(p) = p * (R - p) is at floor(R / 2) */
++	p_peak = ranks / 2;
++	p_1x = (arch_cores < p_peak) ? arch_cores : p_peak;
++	p_eff = p_1x;
++
++	/*
++	 * Oversubscription only affects backend choice inside the window where
++	 * 1x cores stays below max_qp while the unconstrained peak reaches
++	 * max_qp. Apply the 2x overcommit cap exclusively inside that window.
++	 */
++	if (gprov_calc_cc(ranks, p_1x) < max_qp &&
++	    gprov_calc_cc(ranks, p_peak) >= max_qp) {
++		uint64_t p_2x =
++			(uint64_t) arch_cores * GPROV_MAX_OVERCOMMIT_FACTOR;
++		p_eff = (p_2x < p_peak) ? p_2x : p_peak;
++	}
++
++	return (p_eff > UINT32_MAX) ? UINT32_MAX : (uint32_t) p_eff;
++}
++
++int gprov_evaluate_scale_policy(struct gprov_topology *topo)
++{
++	uint64_t ranks = 0;
++
++	memset(topo, 0, sizeof(*topo));
++	topo->max_qp = gprov_get_max_qp_threshold();
++
++	/*
++	 * Evaluate inner MPI launchers before direct Slurm so 1-daemon-per-node
++	 * srun bootstrap steps (Hydra / Open MPI) do not mask real rank counts.
++	 * Every launcher feeds its cluster-global rank count into the same
++	 * gprov_worst_case_ppn() policy.
++	 */
++
++	/* Level 1: Open MPI / PRRTE Launcher */
++	if ((gprov_parse_u64_env("OMPI_COMM_WORLD_SIZE", &ranks) &&
++	     ranks > 0) ||
++	    (gprov_parse_u64_env("PMIX_SIZE", &ranks) && ranks > 0)) {
++		topo->launcher = GPROV_LAUNCHER_OPENMPI;
++		topo->total_ranks = ranks;
++		topo->ppn_eff = gprov_worst_case_ppn(ranks, topo->max_qp);
++		goto compute_decision;
++	}
++
++	/* Level 2: Intel MPI / Hydra Launcher */
++	if ((gprov_parse_u64_env("PMI_SIZE", &ranks) && ranks > 0) ||
++	    (gprov_parse_u64_env("MPI_NRANKS", &ranks) && ranks > 0)) {
++		topo->launcher = GPROV_LAUNCHER_INTELMPI;
++		topo->total_ranks = ranks;
++		topo->ppn_eff = gprov_worst_case_ppn(ranks, topo->max_qp);
++		goto compute_decision;
++	}
++
++	/*
++	 * Level 3: Direct Slurm Launcher.
++	 * Use SLURM_STEP_NUM_TASKS (always set to the active step's global
++	 * task count by Slurm's env_array_for_step(), even under
++	 * --preserve-env and hetjob) rather than SLURM_NTASKS/SLURM_NPROCS,
++	 * which can hold stale outer salloc/sbatch allocation counts.
++	 */
++	if (gprov_parse_u64_env("SLURM_STEP_NUM_TASKS", &ranks) && ranks > 0) {
++		topo->launcher = GPROV_LAUNCHER_SLURM;
++		topo->total_ranks = ranks;
++		topo->ppn_eff = gprov_worst_case_ppn(ranks, topo->max_qp);
++		goto compute_decision;
++	}
++
++	/* Level 4: Standalone Baseline */
++	topo->launcher = GPROV_LAUNCHER_STANDALONE;
++	topo->total_ranks = 1;
++	topo->ppn_eff = 1;
++	topo->connection_ceiling = 0;
++	topo->auto_selected_mode = GPROV_MODE_RXM;
++	return 0;
++
++compute_decision:
++	if (topo->total_ranks == 0)
++		topo->total_ranks = 1;
++	if (topo->ppn_eff == 0)
++		topo->ppn_eff = 1;
++	if (topo->ppn_eff > topo->total_ranks)
++		topo->ppn_eff = (uint32_t) topo->total_ranks;
++
++	/* CC = PPN_eff * (R - PPN_eff) */
++	topo->connection_ceiling =
++		gprov_calc_cc(topo->total_ranks, topo->ppn_eff);
++
++	if (topo->connection_ceiling < topo->max_qp) {
++		topo->auto_selected_mode = GPROV_MODE_RXM;
++	} else {
++		topo->auto_selected_mode = GPROV_MODE_PSM3;
++	}
++
++	return 0;
++}
+diff --git a/prov/gprov/src/gprov_tuning.c b/prov/gprov/src/gprov_tuning.c
+new file mode 100644
+index 0000000..c0a8922
+--- /dev/null
++++ b/prov/gprov/src/gprov_tuning.c
+@@ -0,0 +1,743 @@
++/*
++ * Copyright (c) 2026 Google LLC. All rights reserved.
++ *
++ * This software is available to you under a choice of one of two
++ * licenses.  You may choose to be licensed under the terms of the GNU
++ * General Public License (GPL) Version 2, available from the file
++ * COPYING in the main directory of this source tree, or the
++ * BSD license below:
++ *
++ *     Redistribution and use in source and binary forms, with or
++ *     without modification, are permitted provided that the following
++ *     conditions are met:
++ *
++ *      - Redistributions of source code must retain the above
++ *        copyright notice, this list of conditions and the following
++ *        disclaimer.
++ *
++ *      - Redistributions in binary form must reproduce the above
++ *        copyright notice, this list of conditions and the following
++ *        disclaimer in the documentation and/or other materials
++ *        provided with the distribution.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
++ * EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
++ * MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
++ * NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS
++ * BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN
++ * ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
++ * CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
++ * SOFTWARE.
++ */
++
++#include "gprov_tuning.h"
++#include "gprov.h"
++#include <errno.h>
++#include <fcntl.h>
++#include <unistd.h>
++
++#define GPROV_PROC_ENVIRON_PATH	  "/proc/self/environ"
++#define GPROV_PROC_ENVIRON_CHUNK  4096
++#define GPROV_PROC_ENVIRON_MAX_SZ (4U * 1024U * 1024U)
++
++/*
++ * PSM3's Verbs HAL calculates default receive CQ depth as:
++ *   hfi_num_recv_cqes = hfi_num_recv_wqes + HFI_TF_NFLOWS (32) + 1000
++ * (see prov/psm3/psm3/hal_verbs/verbs_ep.c). When PSM3_NUM_RECV_CQES is
++ * explicitly set, it must include this 1032-entry headroom above
++ * PSM3_NUM_RECV_WQES to prevent CQ overflow under concurrent tidflows
++ * (32 max concurrent receiver-side RDMA Write with Immediate flows +
++ * 1000 fixed safety headroom).
++ */
++#define PSM3_CQ_OVERHEAD_ENTRIES 1032
++
++/*
++ * CloudRDMA irdma user-space provider enforces a maximum CQ capacity of
++ * uk_attrs->max_hw_cq_size - 1 = 1048575 - 1 = 1048574 entries in ucreate_cq()
++ * (see providers/irdma/uverbs.c and ibv_devinfo max_cqe).
++ *
++ * In Mode 0 (verbs;ofi_rxm), rxm_ep_msg_cq_open() sizes the shared MSG CQ as:
++ *   - Non-SRX (default): (msg_rx_size + msg_tx_size) * ofi_universe_size
++ *   - SRX (USE_SRX=1):   msg_rx_size + msg_tx_size * ofi_universe_size
++ * and rxm_ep_cq_open() sizes the endpoint CQ (and util_cq circular queue) as:
++ *   rx_size * 1024 + tx_size * ofi_universe_size
++ * (see prov/rxm/src/rxm_ep.c and prov/rxm/src/rxm_init.c).
++ *
++ * GPROV_MAX_UNIVERSE_SIZE (3072) caps FI_UNIVERSE_SIZE in Pass 3 so that at
++ * default rx_size=2048, tx_size=2048, the endpoint CQ stays at 2^23 (8,388,608)
++ * entries instead of rounding up to 2^24 (16,777,216) entries.
++ */
++#define IRDMA_MAX_CQ_ENTRIES	  1048574
++#define GPROV_MAX_UNIVERSE_SIZE	  3072
++#define RXM_DEFAULT_MSG_RXTX_SIZE 128
++#define RXM_DEFAULT_MSG_SRX_SIZE  4096
++
++/*
++ * CloudRDMA irdma Gen 3/Gen 4 (Intel IPU E2000) enforces a hardware
++ * maximum inline data size of IG3RDMA_MAX_INLINE_DATA_SIZE = 216 bytes in
++ * irdma_ucreate_qp() (uk_attrs->max_hw_inline). Requests > 216 fail silently
++ * with EINVAL before SQ quanta validation; clamping both FI_VERBS_INLINE_SIZE
++ * and PSM3_SEND_IMMEDIATE_SIZE to 216 prevents silent hardware-ceiling
++ * rejections in PSM3 and avoids binary-search probe ioctls in prov/verbs,
++ * while letting libirdma's coupled SQ-quanta check report any max_send_wr /
++ * max_inline conflict explicitly in logs.
++ */
++#define IRDMA_MAX_INLINE_DATA	  216
++
++/*
++ * Strict string-to-size_t parser for raw environment strings.
++ * Note: fi_param_get_size_t() cannot be used here because:
++ *   1. Transform callbacks receive raw string values directly.
++ *   2. During GPROV_INI, downstream providers (psm3, ofi_rxm, verbs) have not
++ *      yet run fi_param_define(), and native PSM3_* variables do not use the
++ *      FI_<PROV>_* parameter registry.
++ */
++static bool gprov_parse_size(const char *str, size_t *out)
++{
++	char *endptr = NULL;
++	unsigned long long val;
++
++	if (!str || *str == '\0')
++		return false;
++
++	errno = 0;
++	val = strtoull(str, &endptr, 10);
++	if (errno != 0 || endptr == str || *endptr != '\0')
++		return false;
++
++	*out = (size_t) val;
++	return true;
++}
++
++/*
++ * Boolean environment parser matching Libfabric's fi_parse_bool() semantics.
++ */
++static bool gprov_parse_bool(const char *str)
++{
++	if (!str || *str == '\0')
++		return false;
++
++	return (strcmp(str, "1") == 0 || strcasecmp(str, "true") == 0 ||
++		strcasecmp(str, "yes") == 0 || strcasecmp(str, "on") == 0);
++}
++
++/*
++ * Generates numeric clamping transform callbacks:
++ *   - xform_clamp_u16  ([0, 65535]): Clamps FI_OFI_RXM_BUFFER_SIZE so large
++ *     FI_GPROV_RNDV_THRESH values do not cause bounce-buffer OOM.
++ */
++#define DEFINE_CLAMP_FUNC(suffix, max_val)                                 \
++	static int xform_clamp_##suffix(const char *in_val, char *out_buf, \
++					size_t out_len)                    \
++	{                                                                  \
++		size_t val = 0;                                            \
++		if (!gprov_parse_size(in_val, &val))                       \
++			return -FI_EINVAL;                                 \
++		if (val > (max_val))                                       \
++			val = (max_val);                                   \
++		snprintf(out_buf, out_len, "%zu", val);                    \
++		return 0;                                                  \
++	}
++
++DEFINE_CLAMP_FUNC(u16, 65535)
++
++/*
++ * Clamps an inline-size target variable to IRDMA_MAX_INLINE_DATA (216 bytes)
++ * and logs a warning whenever FI_GPROV_INLINE_SIZE exceeds the hardware
++ * ceiling.
++ */
++static int gprov_clamp_irdma_inline(const char *target_env, const char *in_val,
++				    char *out_buf, size_t out_len)
++{
++	size_t val = 0;
++
++	if (!gprov_parse_size(in_val, &val))
++		return -FI_EINVAL;
++
++	if (val > IRDMA_MAX_INLINE_DATA) {
++		GPROV_WARN("Clamped %s from %zu to %d "
++			   "(irdma max_hw_inline=%d)",
++			   target_env, val, IRDMA_MAX_INLINE_DATA,
++			   IRDMA_MAX_INLINE_DATA);
++		val = IRDMA_MAX_INLINE_DATA;
++	}
++	snprintf(out_buf, out_len, "%zu", val);
++	return 0;
++}
++
++static int xform_clamp_verbs_inline(const char *in_val, char *out_buf,
++				    size_t out_len)
++{
++	return gprov_clamp_irdma_inline("FI_VERBS_INLINE_SIZE", in_val, out_buf,
++					out_len);
++}
++
++static int xform_clamp_psm3_inline(const char *in_val, char *out_buf,
++				   size_t out_len)
++{
++	return gprov_clamp_irdma_inline("PSM3_SEND_IMMEDIATE_SIZE", in_val,
++					out_buf, out_len);
++}
++
++/*
++ * Checks if `in_val` corresponds to an RDMA Verbs device name (either via
++ * `/sys/class/infiniband/<in_val>` or the `irdma` / `mlx` / `hfi` / `roce`
++ * device naming convention).
++ */
++static bool gprov_is_rdma_device_name(const char *in_val)
++{
++	char sysfs_path[256];
++
++	if (!in_val || *in_val == '\0')
++		return false;
++
++	if (strstr(in_val, "/") != NULL)
++		return false;
++
++	snprintf(sysfs_path, sizeof(sysfs_path), "/sys/class/infiniband/%s",
++		 in_val);
++	if (access(sysfs_path, F_OK) == 0)
++		return true;
++
++	if (!strncasecmp(in_val, "irdma", 5) ||
++	    !strncasecmp(in_val, "mlx", 3) || !strncasecmp(in_val, "hfi", 3) ||
++	    !strncasecmp(in_val, "roce", 4))
++		return true;
++
++	return false;
++}
++
++/*
++ * Shared helper for xform_verbs_dev and xform_verbs_net: copies `in_val` into
++ * `out_buf` when its classification (RDMA device vs. netdev interface) matches
++ * `match_rdma_dev`, or returns -FI_ENODATA so setenv() is skipped for the
++ * non-matching target variable.
++ */
++static int xform_verbs_iface_filter(const char *in_val, bool match_rdma_dev,
++				    char *out_buf, size_t out_len)
++{
++	if (!in_val || *in_val == '\0')
++		return -FI_ENODATA;
++
++	if (gprov_is_rdma_device_name(in_val) != match_rdma_dev)
++		return -FI_ENODATA;
++
++	snprintf(out_buf, out_len, "%s", in_val);
++	return 0;
++}
++
++/*
++ * Populates FI_VERBS_DEVICE_NAME only when FI_GPROV_IFACE (`in_val`) is an
++ * RDMA verbs device name (e.g., `irdma0`, `mlx5_0`).
++ */
++static int xform_verbs_dev(const char *in_val, char *out_buf, size_t out_len)
++{
++	return xform_verbs_iface_filter(in_val, true, out_buf, out_len);
++}
++
++/*
++ * Populates FI_VERBS_IFACE only when FI_GPROV_IFACE (`in_val`) is a network
++ * interface name (e.g., `eth0`, `ens4`).
++ */
++static int xform_verbs_net(const char *in_val, char *out_buf, size_t out_len)
++{
++	return xform_verbs_iface_filter(in_val, false, out_buf, out_len);
++}
++
++/*
++ * Table 1: Unified Tunables (FI_GPROV_*) + Unified Tunable Defaults
++ */
++const struct gprov_unified_entry gprov_unified_table[] = {
++	{.gprov_env = "FI_GPROV_RNDV_THRESH",
++	 .param_name = "rndv_thresh",
++	 .description = "Unified Rendezvous threshold in bytes across "
++			"verbs;ofi_rxm and psm3",
++	 .rxm_targets = {{"FI_OFI_RXM_BUFFER_SIZE", "4096", xform_clamp_u16},
++			 {NULL, NULL, NULL}},
++	 .psm3_targets = {{"PSM3_MQ_RNDV_NIC_THRESH", "65536", NULL},
++			  {NULL, NULL, NULL}}},
++	{.gprov_env = "FI_GPROV_INLINE_SIZE",
++	 .param_name = "inline_size",
++	 .description = "Unified max hardware inline payload size in bytes",
++	 .rxm_targets = {{"FI_VERBS_INLINE_SIZE", "39",
++			  xform_clamp_verbs_inline},
++			 {NULL, NULL, NULL}},
++	 .psm3_targets = {{"PSM3_SEND_IMMEDIATE_SIZE", "64",
++			   xform_clamp_psm3_inline},
++			  {NULL, NULL, NULL}}},
++	{.gprov_env = "FI_GPROV_RX_QUEUE_SIZE",
++	 .param_name = "rx_queue_size",
++	 .description = "Unified receive work queue depth in descriptors",
++	 .rxm_targets = {{"FI_OFI_RXM_RX_SIZE", "2048", NULL},
++			 {"FI_VERBS_RX_SIZE", "2048", NULL},
++			 {NULL, NULL, NULL}},
++	 .psm3_targets = {{"PSM3_NUM_RECV_WQES", "32767", NULL},
++			  {NULL, NULL, NULL}}},
++	{.gprov_env = "FI_GPROV_TX_QUEUE_SIZE",
++	 .param_name = "tx_queue_size",
++	 .description = "Unified transmit work queue depth in descriptors",
++	 .rxm_targets = {{"FI_OFI_RXM_TX_SIZE", "2048", NULL},
++			 {"FI_VERBS_TX_SIZE", "2048", NULL},
++			 {NULL, NULL, NULL}},
++	 .psm3_targets = {{"PSM3_NUM_SEND_WQES", "4080", NULL},
++			  {NULL, NULL, NULL}}},
++	{.gprov_env = "FI_GPROV_CQ_SIZE",
++	 .param_name = "cq_size",
++	 .description = "Unified Completion Queue depth in entries",
++	 .rxm_targets = {{NULL, NULL, NULL}},
++	 .psm3_targets = {{"PSM3_NUM_RECV_CQES", "65536", NULL},
++			  {NULL, NULL, NULL}}},
++	{.gprov_env = "FI_GPROV_MR_CACHE_SIZE",
++	 .param_name = "mr_cache_size",
++	 .description = "Unified kernel MR cache size in MB",
++	 .rxm_targets = {{NULL, NULL, NULL}},
++	 .psm3_targets = {{"PSM3_RV_MR_CACHE_SIZE", "1024", NULL},
++			  {NULL, NULL, NULL}}},
++	{.gprov_env = "FI_GPROV_IFACE",
++	 .param_name = "iface",
++	 .description =
++		 "Unified RDMA device name or network interface selector",
++	 .rxm_targets = {{"FI_VERBS_DEVICE_NAME", NULL, xform_verbs_dev},
++			 {"FI_VERBS_IFACE", NULL, xform_verbs_net},
++			 {NULL, NULL, NULL}},
++	 .psm3_targets = {{"PSM3_NIC", NULL, NULL}, {NULL, NULL, NULL}}},
++};
++
++const size_t gprov_unified_table_count = count_of(gprov_unified_table);
++
++/*
++ * Table 2: Tier 0 Fixed Platform Baselines (Hardware/Driver settings with no
++ * corresponding FI_GPROV_* knob)
++ */
++const struct gprov_tier0_entry gprov_tier0_table[] = {
++	{"PSM3_HAL", "verbs", NULL},
++	{"PSM3_RDMA", "1", NULL},
++	{"PSM3_ALLOW_ROUTERS", "1", NULL},
++	{"PSM3_MR_CACHE_MODE", "1", NULL},
++	{"PSM3_MTU", "-1", NULL},
++	{"PSM3_ERRCHK_TIMEOUT", "2000:2000", NULL},
++	{"PSM3_FLOW_CREDITS", "256", NULL},
++	{"PSM3_IDENTIFY", "1", NULL},
++	{"PSM3_MEMORY", "large", NULL},
++	{"PSM3_PRINT_STATS", "0", NULL},
++	{"PSM3_RV_FR_PAGE_LIST_LEN", "256", NULL},
++	{"PSM3_SEND_REAP_THRESH", "1", NULL},
++	{"PSM3_CONNECT_CREDITS", "100", NULL},
++	{"FI_PSM3_LAZY_CONN", "1", NULL},
++	{"IRDMA_SHARED_UD_CREDITS", "64", NULL},
++	{"IRDMA_TRANSPARENT_UD_QD_OVERRIDE", "1", NULL},
++	{"FI_OFI_RXM_SAR_LIMIT", "2147483648", NULL},
++	{"FI_OFI_RXM_USE_RNDV_WRITE", "0", NULL},
++	{"FI_UNIVERSE_SIZE", "3072", NULL},
++};
++
++const size_t gprov_tier0_table_count = count_of(gprov_tier0_table);
++
++void gprov_define_tuning_params(void)
++{
++	size_t i;
++
++	for (i = 0; i < gprov_unified_table_count; i++) {
++		fi_param_define(&gprov_prov, gprov_unified_table[i].param_name,
++				FI_PARAM_STRING,
++				gprov_unified_table[i].description);
++	}
++}
++
++/*
++ * Returns true if gprov environment injection should be skipped.
++ * Injection only runs when gprov is explicitly targeted via FI_PROVIDER,
++ * I_MPI_OFI_PROVIDER, OMPI_MCA_mtl_ofi_provider_include, or FI_GPROV_MODE.
++ */
++static bool gprov_should_skip_injection(void)
++{
++	const char *ompi = getenv("OMPI_MCA_mtl_ofi_provider_include");
++
++	if (gprov_is_env_injection_skipped()) {
++		GPROV_LOG("Skipping gprov env injection (surviving_mask == 0)");
++		return true;
++	}
++
++	if (ompi && *ompi != '\0' && gprov_parse_env_filter_mask(ompi) == 0) {
++		GPROV_LOG("Skipping gprov env injection because "
++			  "OMPI_MCA_mtl_ofi_provider_include=%s excludes gprov",
++			  ompi);
++		return true;
++	}
++
++	return false;
++}
++
++/*
++ * Checks whether `name=val` (non-empty) was present in the process's initial
++ * execve() environment via /proc/self/environ. Used specifically for
++ * FI_OFI_RXM_RX_SIZE (which Intel MPI injects in-process at >= 1025 ranks
++ * before dlopen("libfabric.so.1")) to distinguish a genuine user Tier 2
++ * override from an MPI runtime injection.
++ *
++ * Conservatively returns true if /proc/self/environ cannot be opened/read,
++ * appears empty/wiped, or exceeds GPROV_PROC_ENVIRON_MAX_SZ.
++ */
++static bool gprov_env_matches_initial(const char *name, const char *val)
++{
++	int fd;
++	int flags = O_RDONLY;
++	char *buf = NULL;
++	size_t len = 0;
++	size_t cap = GPROV_PROC_ENVIRON_CHUNK;
++	size_t name_len, val_len;
++	const char *p, *end;
++	bool matched = false;
++	bool loaded = false;
++
++	if (!name || !val || *val == '\0')
++		return false;
++
++#ifdef O_CLOEXEC
++	flags |= O_CLOEXEC;
++#endif
++	fd = open(GPROV_PROC_ENVIRON_PATH, flags);
++	if (fd < 0) {
++		GPROV_WARN("Unable to open %s (errno=%d); assuming %s is "
++			   "user-set",
++			   GPROV_PROC_ENVIRON_PATH, errno, name);
++		return true;
++	}
++
++	buf = malloc(cap);
++	if (!buf) {
++		GPROV_WARN("Unable to allocate %zu-byte buffer for %s; "
++			   "assuming %s is user-set",
++			   cap, GPROV_PROC_ENVIRON_PATH, name);
++		close(fd);
++		return true;
++	}
++
++	for (;;) {
++		ssize_t n;
++
++		if (len == cap) {
++			if (cap >= GPROV_PROC_ENVIRON_MAX_SZ) {
++				char extra;
++				do {
++					n = read(fd, &extra, 1);
++				} while (n < 0 && errno == EINTR);
++				if (n == 0) {
++					loaded = true;
++				} else if (n > 0) {
++					GPROV_WARN("%s exceeds %u-byte limit; "
++						   "assuming %s is user-set",
++						   GPROV_PROC_ENVIRON_PATH,
++						   GPROV_PROC_ENVIRON_MAX_SZ,
++						   name);
++				} else {
++					GPROV_WARN("Failed reading %s "
++						   "(errno=%d); assuming %s "
++						   "is user-set",
++						   GPROV_PROC_ENVIRON_PATH,
++						   errno, name);
++				}
++				break;
++			}
++			size_t new_cap = cap * 2;
++			if (new_cap > GPROV_PROC_ENVIRON_MAX_SZ)
++				new_cap = GPROV_PROC_ENVIRON_MAX_SZ;
++			char *tmp = realloc(buf, new_cap);
++			if (!tmp) {
++				GPROV_WARN("Unable to grow %s buffer to %zu "
++					   "bytes; assuming %s is user-set",
++					   GPROV_PROC_ENVIRON_PATH, new_cap,
++					   name);
++				break;
++			}
++			buf = tmp;
++			cap = new_cap;
++		}
++
++		n = read(fd, buf + len, cap - len);
++		if (n < 0) {
++			if (errno == EINTR)
++				continue;
++			GPROV_WARN("Failed reading %s (errno=%d); assuming %s "
++				   "is user-set",
++				   GPROV_PROC_ENVIRON_PATH, errno, name);
++			break;
++		}
++		if (n == 0) {
++			loaded = true;
++			break;
++		}
++		len += (size_t) n;
++	}
++	close(fd);
++
++	if (!loaded) {
++		free(buf);
++		return true;
++	}
++
++	if (len == 0) {
++		GPROV_WARN("%s is empty; assuming %s is user-set",
++			   GPROV_PROC_ENVIRON_PATH, name);
++		free(buf);
++		return true;
++	}
++
++	name_len = strlen(name);
++	val_len = strlen(val);
++	p = buf;
++	end = buf + len;
++
++	while (p < end) {
++		const char *nul = memchr(p, '\0', (size_t) (end - p));
++		size_t entry_len = nul ? (size_t) (nul - p) :
++					 (size_t) (end - p);
++
++		if (entry_len > name_len &&
++		    strncmp(p, name, name_len) == 0 && p[name_len] == '=') {
++			size_t init_vlen = entry_len - (name_len + 1);
++			matched = (init_vlen == val_len &&
++				   memcmp(p + name_len + 1, val, val_len) == 0);
++			break;
++		}
++
++		p = nul ? nul + 1 : end;
++	}
++
++	free(buf);
++	return matched;
++}
++
++static void gprov_apply_target_list(const char *gprov_env, const char *u_val,
++				    const struct gprov_target_map *targets)
++{
++	char buf[256];
++	char prev_val[256];
++	size_t t;
++
++	for (t = 0; t < GPROV_MAX_TARGETS_PER_PROV && targets[t].env_name;
++	     t++) {
++		const struct gprov_target_map *target = &targets[t];
++		const char *existing = getenv(target->env_name);
++
++		if (existing != NULL) {
++			if (u_val == NULL)
++				continue;
++
++			if (strcmp(target->env_name, "FI_OFI_RXM_RX_SIZE") !=
++				    0 ||
++			    gprov_env_matches_initial(target->env_name,
++						      existing)) {
++				GPROV_WARN("Native override %s=%s takes "
++					   "precedence over %s=%s",
++					   target->env_name, existing,
++					   gprov_env, u_val);
++				continue;
++			}
++		}
++
++		if (u_val != NULL) {
++			const char *inject_val = u_val;
++			if (target->transform) {
++				int rc = target->transform(u_val, buf,
++							   sizeof(buf));
++				if (rc < 0)
++					continue;
++				inject_val = buf;
++			}
++			if (existing != NULL) {
++				snprintf(prev_val, sizeof(prev_val), "%s",
++					 existing);
++				setenv(target->env_name, inject_val, 1);
++				GPROV_LOG("Tier 1 Unified %s=%s overrides "
++					  "runtime-injected %s=%s -> %s",
++					  gprov_env, u_val, target->env_name,
++					  prev_val, inject_val);
++			} else {
++				setenv(target->env_name, inject_val, 0);
++				GPROV_LOG("Tier 1 Unified %s=%s -> %s=%s",
++					  gprov_env, u_val, target->env_name,
++					  inject_val);
++			}
++		} else if (target->default_val != NULL) {
++			setenv(target->env_name, target->default_val, 0);
++			GPROV_LOG("Unified Default (%s unset) -> %s=%s",
++				  gprov_env, target->env_name,
++				  target->default_val);
++		}
++	}
++}
++
++static void gprov_validate_coupled_env(bool user_locked_rxm_buf,
++				       bool user_locked_rxm_sar,
++				       bool user_locked_psm3_cqes)
++{
++	size_t buf_sz = 0, sar_sz = 0;
++	size_t wqes = 0, cqes = 0;
++	size_t univ_sz = 0;
++	char tmp[64];
++
++	/*
++	 * Coupled Clamp 1: FI_OFI_RXM_BUFFER_SIZE <= FI_OFI_RXM_SAR_LIMIT
++	 */
++	if (gprov_parse_size(getenv("FI_OFI_RXM_BUFFER_SIZE"), &buf_sz) &&
++	    gprov_parse_size(getenv("FI_OFI_RXM_SAR_LIMIT"), &sar_sz) &&
++	    buf_sz > sar_sz) {
++		if (!user_locked_rxm_buf) {
++			size_t clamped = sar_sz > 65535 ? 65535 : sar_sz;
++			snprintf(tmp, sizeof(tmp), "%zu", clamped);
++			setenv("FI_OFI_RXM_BUFFER_SIZE", tmp, 1);
++			GPROV_WARN("Clamped FI_OFI_RXM_BUFFER_SIZE from %zu to "
++				   "%zu to satisfy FI_OFI_RXM_SAR_LIMIT=%zu",
++				   buf_sz, clamped, sar_sz);
++		} else if (!user_locked_rxm_sar) {
++			snprintf(tmp, sizeof(tmp), "%zu", buf_sz);
++			setenv("FI_OFI_RXM_SAR_LIMIT", tmp, 1);
++			GPROV_WARN(
++				"Raised FI_OFI_RXM_SAR_LIMIT from %zu to %zu "
++				"to satisfy user FI_OFI_RXM_BUFFER_SIZE=%zu",
++				sar_sz, buf_sz, buf_sz);
++		}
++	}
++
++	/*
++	 * Coupled Clamp 2:
++	 * PSM3_NUM_RECV_CQES >= PSM3_NUM_RECV_WQES + PSM3_CQ_OVERHEAD_ENTRIES
++	 */
++	if (gprov_parse_size(getenv("PSM3_NUM_RECV_WQES"), &wqes) &&
++	    gprov_parse_size(getenv("PSM3_NUM_RECV_CQES"), &cqes) && cqes > 0 &&
++	    cqes < wqes + PSM3_CQ_OVERHEAD_ENTRIES && !user_locked_psm3_cqes) {
++		size_t min_cqes = wqes + PSM3_CQ_OVERHEAD_ENTRIES;
++		snprintf(tmp, sizeof(tmp), "%zu", min_cqes);
++		setenv("PSM3_NUM_RECV_CQES", tmp, 1);
++		GPROV_WARN("Raised PSM3_NUM_RECV_CQES from %zu to %zu "
++			   "(PSM3_NUM_RECV_WQES=%zu + %d)",
++			   cqes, min_cqes, wqes, PSM3_CQ_OVERHEAD_ENTRIES);
++	}
++
++	/*
++	 * Coupled Clamp 3:
++	 * Clamp FI_UNIVERSE_SIZE so ofi_rxm's shared MSG CQ does not exceed
++	 * irdma's hardware max_cqe limit (IRDMA_MAX_CQ_ENTRIES = 1048574) or
++	 * the platform universe size ceiling (GPROV_MAX_UNIVERSE_SIZE = 3072).
++	 * Protects both Intel MPI auto-injected FI_UNIVERSE_SIZE (set in
++	 * MPIDI_OFI_mpi_init_hook before fi_ini) and user-supplied values.
++	 */
++	if (gprov_parse_size(getenv("FI_UNIVERSE_SIZE"), &univ_sz) &&
++	    univ_sz > 0) {
++		bool use_srx = gprov_parse_bool(getenv("FI_OFI_RXM_USE_SRX"));
++		size_t msg_rx = 0, msg_tx = 0, max_univ;
++
++		if (!gprov_parse_size(getenv("FI_OFI_RXM_MSG_RX_SIZE"),
++				      &msg_rx) ||
++		    msg_rx == 0) {
++			msg_rx = use_srx ? RXM_DEFAULT_MSG_SRX_SIZE :
++					   RXM_DEFAULT_MSG_RXTX_SIZE;
++		}
++		if (!gprov_parse_size(getenv("FI_OFI_RXM_MSG_TX_SIZE"),
++				      &msg_tx) ||
++		    msg_tx == 0) {
++			msg_tx = RXM_DEFAULT_MSG_RXTX_SIZE;
++		}
++
++		if (use_srx) {
++			max_univ = (msg_rx < IRDMA_MAX_CQ_ENTRIES) ?
++					   (IRDMA_MAX_CQ_ENTRIES - msg_rx) /
++						   msg_tx :
++					   1;
++		} else {
++			max_univ = IRDMA_MAX_CQ_ENTRIES / (msg_rx + msg_tx);
++		}
++		if (max_univ > GPROV_MAX_UNIVERSE_SIZE)
++			max_univ = GPROV_MAX_UNIVERSE_SIZE;
++		if (max_univ == 0)
++			max_univ = 1;
++
++		if (univ_sz > max_univ) {
++			snprintf(tmp, sizeof(tmp), "%zu", max_univ);
++			setenv("FI_UNIVERSE_SIZE", tmp, 1);
++			GPROV_WARN(
++				"Clamped FI_UNIVERSE_SIZE from %zu to %zu "
++				"for ofi_rxm (max_univ=%d, irdma max_cqe=%d, "
++				"msg_rx=%zu, msg_tx=%zu, srx=%d)",
++				univ_sz, max_univ, GPROV_MAX_UNIVERSE_SIZE,
++				IRDMA_MAX_CQ_ENTRIES, msg_rx, msg_tx,
++				use_srx ? 1 : 0);
++		}
++	}
++}
++
++int gprov_apply_env_tunings(void)
++{
++	bool user_locked_rxm_buf;
++	bool user_locked_rxm_sar;
++	bool user_locked_psm3_cqes;
++	size_t i;
++
++	if (gprov_should_skip_injection())
++		return FI_SUCCESS;
++
++	/*
++	 * Snapshot explicit Tier 2 user locks for coupled invariant checks
++	 * before Pass 1 & Pass 2 populate environ.
++	 */
++	user_locked_rxm_buf = (getenv("FI_OFI_RXM_BUFFER_SIZE") != NULL);
++	user_locked_rxm_sar = (getenv("FI_OFI_RXM_SAR_LIMIT") != NULL);
++	user_locked_psm3_cqes = (getenv("PSM3_NUM_RECV_CQES") != NULL);
++
++	/*
++	 * Pass 1: Unified Tunables (FI_GPROV_*) & Unified Tunable Defaults
++	 */
++	for (i = 0; i < gprov_unified_table_count; i++) {
++		const struct gprov_unified_entry *entry =
++			&gprov_unified_table[i];
++		const char *u_val = getenv(entry->gprov_env);
++
++		if (u_val && *u_val == '\0')
++			u_val = NULL;
++
++		gprov_apply_target_list(entry->gprov_env, u_val,
++					entry->rxm_targets);
++		gprov_apply_target_list(entry->gprov_env, u_val,
++					entry->psm3_targets);
++	}
++
++	/*
++	 * Pass 2: Tier 0 Fixed Platform Baselines
++	 */
++	for (i = 0; i < gprov_tier0_table_count; i++) {
++		const struct gprov_tier0_entry *t0 = &gprov_tier0_table[i];
++		char buf[128];
++		const char *val = t0->default_val;
++
++		if (getenv(t0->env_name) != NULL)
++			continue;
++
++		if (t0->dynamic_fn) {
++			if (t0->dynamic_fn(NULL, buf, sizeof(buf)) == 0)
++				val = buf;
++		}
++
++		if (val) {
++			setenv(t0->env_name, val, 0);
++			GPROV_LOG("Tier 0 Platform Baseline -> %s=%s",
++				  t0->env_name, val);
++		}
++	}
++
++	/*
++	 * Pass 3: Coupled Invariant Clamps & Core Libfabric Global Refresh
++	 */
++	gprov_validate_coupled_env(user_locked_rxm_buf, user_locked_rxm_sar,
++				   user_locked_psm3_cqes);
++
++	/*
++	 * Core Libfabric latches FI_UNIVERSE_SIZE (via ofi_params_init() in
++	 * common.c) earlier in fi_ini(), before GPROV_INIT runs. Re-run
++	 * ofi_params_init() (declared in include/ofi.h) so core parameters
++	 * reflect the values injected above before RXM_INIT and VERBS_INIT run.
++	 */
++	ofi_params_init();
++
++	return FI_SUCCESS;
++}
+diff --git a/prov/gprov/src/gprov_tuning.h b/prov/gprov/src/gprov_tuning.h
+new file mode 100644
+index 0000000..034fcd1
+--- /dev/null
++++ b/prov/gprov/src/gprov_tuning.h
+@@ -0,0 +1,139 @@
++/*
++ * Copyright (c) 2026 Google LLC. All rights reserved.
++ *
++ * This software is available to you under a choice of one of two
++ * licenses.  You may choose to be licensed under the terms of the GNU
++ * General Public License (GPL) Version 2, available from the file
++ * COPYING in the main directory of this source tree, or the
++ * BSD license below:
++ *
++ *     Redistribution and use in source and binary forms, with or
++ *     without modification, are permitted provided that the following
++ *     conditions are met:
++ *
++ *      - Redistributions of source code must retain the above
++ *        copyright notice, this list of conditions and the following
++ *        disclaimer.
++ *
++ *      - Redistributions in binary form must reproduce the above
++ *        copyright notice, this list of conditions and the following
++ *        disclaimer in the documentation and/or other materials
++ *        provided with the distribution.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
++ * EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
++ * MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
++ * NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS
++ * BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN
++ * ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
++ * CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
++ * SOFTWARE.
++ */
++
++#ifndef GPROV_TUNING_H
++#define GPROV_TUNING_H
++
++#include <stdbool.h>
++#include <stddef.h>
++
++/*
++ * gprov 3-Tier Configuration & Unified Tuning Model:
++ *
++ *   1. Tier 0 (Platform Baselines):
++ *      Automated, verified CloudRDMA hardware and driver defaults (e.g.,
++ *      PSM3_HAL, PSM3_RDMA, IRDMA_*, FI_OFI_RXM_USE_RNDV_WRITE,
++ *      FI_UNIVERSE_SIZE) injected at startup so out-of-the-box jobs require
++ *      zero manual tuning.
++ *
++ *   2. Tier 1 (RDMA Unified Tunables - FI_GPROV_*):
++ *      A common set of portable RDMA controls (rendezvous threshold, inline
++ *      limits, RX/TX queue depths, CQ size, MR cache capacity, and NIC/iface
++ *      selector) mapped to the underlying providers (verbs;ofi_rxm and psm3),
++ *      with verified per-backend defaults applied when FI_GPROV_* is unset.
++ *
++ *   3. Tier 2 (Provider-Specific Pass-Through):
++ *      Any native provider variable (e.g., FI_OFI_RXM_*, FI_VERBS_*,
++ *      FI_PSM3_*, PSM3_*) explicitly set by the user in the environment passes
++ *      straight through untouched via setenv(..., 0). For FI_OFI_RXM_RX_SIZE
++ *      (which Intel MPI injects in-process at >= 1025 ranks before fi_ini()),
++ *      /proc/self/environ is checked so an explicit FI_GPROV_RX_QUEUE_SIZE
++ *      overrides the runtime-injected value while preserving genuine user
++ *      Tier 2 overrides.
++ *
++ * Precedence Order:
++ *   Explicit User Native Variable (Tier 2) > Explicit Unified Variable
++ *   (Tier 1: FI_GPROV_*) > Runtime-Injected Defaults > Platform Default
++ *   (Tier 0 Baseline / Unified Default)
++ */
++
++#define GPROV_MAX_TARGETS_PER_PROV 4
++
++/*
++ * Transform callback signature for converting a user-supplied FI_GPROV_*
++ * value or computing a dynamic baseline value.
++ *
++ * Return values:
++ *   0           : Success; out_buf contains the null-terminated string to pass
++ *                 to setenv(target_env, out_buf, 0).
++ *   -FI_ENODATA : Conditional skip; do not call setenv() for this target
++ *                 (e.g., when FI_GPROV_IFACE specifies a netdev vs. RDMA dev).
++ *   < 0         : Error or invalid value; skip setenv().
++ */
++typedef int (*gprov_xform_fn)(const char *in_val, char *out_buf,
++			      size_t out_len);
++
++/*
++ * One target provider variable mapped to a Unified Knob (Table 1).
++ * Separates the value injected when FI_GPROV_* is set (via transform or 1:1)
++ * from the Unified Tunable Default injected when FI_GPROV_* is unset.
++ */
++struct gprov_target_map {
++	const char *env_name; /* e.g., "FI_OFI_RXM_BUFFER_SIZE" */
++	const char *default_val; /* Unified Tunable Default when FI_GPROV_* is
++				    unset */
++	gprov_xform_fn transform; /* NULL = 1:1 copy when FI_GPROV_* is set */
++};
++
++/*
++ * Table 1 Entry: Unified Tunables (FI_GPROV_*) + Their Per-Target Defaults.
++ */
++struct gprov_unified_entry {
++	const char *gprov_env; /* e.g., "FI_GPROV_RNDV_THRESH" */
++	const char *param_name; /* e.g., "rndv_thresh" for fi_param_define */
++	const char *description;
++	struct gprov_target_map rxm_targets[GPROV_MAX_TARGETS_PER_PROV];
++	struct gprov_target_map psm3_targets[GPROV_MAX_TARGETS_PER_PROV];
++};
++
++/*
++ * Table 2 Entry: Tier 0 Fixed Platform Baselines (Hardware/Driver settings
++ * that have no corresponding FI_GPROV_* knob).
++ */
++struct gprov_tier0_entry {
++	const char *env_name; /* e.g., "PSM3_RDMA" */
++	const char *default_val; /* e.g., "1" */
++	gprov_xform_fn dynamic_fn; /* Optional dynamic generator (e.g.,
++				      FI_UNIVERSE_SIZE) */
++};
++
++extern const struct gprov_unified_entry gprov_unified_table[];
++extern const size_t gprov_unified_table_count;
++
++extern const struct gprov_tier0_entry gprov_tier0_table[];
++extern const size_t gprov_tier0_table_count;
++
++/*
++ * Registers FI_GPROV_* parameters with Libfabric core via fi_param_define()
++ * so they appear in `fi_info -e`.
++ */
++void gprov_define_tuning_params(void);
++
++/*
++ * Executes the 3-Pass setenv(..., 0) injection engine:
++ *   Pass 1: Unified Tunables (FI_GPROV_*) & Unified Tunable Defaults
++ *   Pass 2: Tier 0 Fixed Platform Baselines
++ *   Pass 3: Coupled cross-parameter invariant clamps + Core global refresh
++ */
++int gprov_apply_env_tunings(void);
++
++#endif /* GPROV_TUNING_H */
+diff --git a/src/fabric.c b/src/fabric.c
+index 75ed4e3..9936e3a 100644
+--- a/src/fabric.c
++++ b/src/fabric.c
+@@ -464,8 +464,18 @@ static struct fi_provider *ofi_get_hook(const char *name)
+ static void ofi_ordered_provs_init(void)
+ {
+ 	char *ordered_prov_names[] = {
+-		"efa", "psm2", "opx", "usnic", "verbs", "cxi",
+-		"psm3", "ucx", "ofi_rxm", "ofi_rxd", "shm",
++		"gprov",
++		"efa",
++		"psm2",
++		"opx",
++		"usnic",
++		"verbs",
++		"cxi",
++		"psm3",
++		"ucx",
++		"ofi_rxm",
++		"ofi_rxd",
++		"shm",
+ 
+ 		/* Initialize the socket based providers last of the
+ 		 * standard providers.  This will result in them being
+@@ -473,15 +483,23 @@ static void ofi_ordered_provs_init(void)
+ 		 */
+ 
+ 		/* Before you add ANYTHING here, read the comment above!!! */
+-		"udp", "tcp", "sockets", "net", /* NOTHING GOES HERE! */
++		"udp",
++		"tcp",
++		"sockets",
++		"net", /* NOTHING GOES HERE! */
+ 		/* Seriously, read it! */
+ 
+ 		/* These are hooking providers only.  Their order
+ 		 * doesn't matter
+ 		 */
+-		"ofi_hook_perf", "ofi_hook_trace", "ofi_hook_profile",
+-		"ofi_hook_monitor", "ofi_hook_debug",
+-		"ofi_hook_noop", "ofi_hook_hmem", "ofi_hook_dmabuf_peer_mem",
++		"ofi_hook_perf",
++		"ofi_hook_trace",
++		"ofi_hook_profile",
++		"ofi_hook_monitor",
++		"ofi_hook_debug",
++		"ofi_hook_noop",
++		"ofi_hook_hmem",
++		"ofi_hook_dmabuf_peer_mem",
+ 
+ 		/* So do the offload providers. */
+ 		"off_coll",
+@@ -977,6 +995,7 @@ void fi_ini(void)
+ 
+ 	ofi_load_dl_prov();
+ 
++	ofi_register_provider(GPROV_INIT, NULL);
+ 	ofi_register_provider(PSM3_INIT, NULL);
+ 	ofi_register_provider(PSM2_INIT, NULL);
+ 	ofi_register_provider(CXI_INIT, NULL);

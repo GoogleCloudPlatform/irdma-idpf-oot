@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: BSD-2-Clause
+# Copyright (c) 2026 Google LLC
+
+diff --git a/prov/gprov/src/gprov_tuning.c b/prov/gprov/src/gprov_tuning.c
+index c0a8922..f668991 100644
+--- a/prov/gprov/src/gprov_tuning.c
++++ b/prov/gprov/src/gprov_tuning.c
+@@ -315,7 +315,7 @@ const struct gprov_tier0_entry gprov_tier0_table[] = {
+ 	{"PSM3_ALLOW_ROUTERS", "1", NULL},
+ 	{"PSM3_MR_CACHE_MODE", "1", NULL},
+ 	{"PSM3_MTU", "-1", NULL},
+-	{"PSM3_ERRCHK_TIMEOUT", "2000:2000", NULL},
++	{"PSM3_ERRCHK_TIMEOUT", "500:2000:2", NULL},
+ 	{"PSM3_FLOW_CREDITS", "256", NULL},
+ 	{"PSM3_IDENTIFY", "1", NULL},
+ 	{"PSM3_MEMORY", "large", NULL},
