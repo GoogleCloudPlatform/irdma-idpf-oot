@@ -56,6 +56,7 @@ DRY_RUN="false"
 REBOOT_REQUIRED="false"
 APT_AR_KEYRING="/usr/share/keyrings/hpn-toolkit-ar.gpg"
 CLEANUP_PATHS=()
+CLEANUP_TRAP_INSTALLED="false"
 
 OS_SUFFIX=""
 OS_MAJOR=""
@@ -68,6 +69,9 @@ CPU_ARCH=""
 AR_REPO=""
 OS_REL_ID=""
 OS_REL_VERSION_ID=""
+PARSED_RPM_NAME=""
+PARSED_RPM_ARCH=""
+PARSED_RPM_EVR=""
 
 # ==============================================================================
 # 2. Logging & Execution Helpers
@@ -129,7 +133,10 @@ cleanup_temp_paths() {
 
 register_cleanup_path() {
   CLEANUP_PATHS+=("$1")
-  trap cleanup_temp_paths EXIT
+  if [[ "${CLEANUP_TRAP_INSTALLED}" != "true" ]]; then
+    trap cleanup_temp_paths EXIT
+    CLEANUP_TRAP_INSTALLED="true"
+  fi
 }
 
 usage() {
@@ -142,6 +149,10 @@ Linux distribution and architecture, and by default installs/updates HPN
 Toolkit packages (prompting for a reboot if idpf-dkms is installed, or
 reloading irdma live when idpf is skipped). Pass --repo-only (or --no-install)
 to only configure repository access and refresh metadata.
+
+Prerequisites:
+  APT distributions (Ubuntu/Debian) require curl or wget to download the
+  Artifact Registry GPG signing key over HTTPS.
 
 Options:
   --distro <os-suffix>       Override detected distro (e.g., rocky-linux-9,
@@ -499,7 +510,10 @@ validate_version_pins() {
 }
 
 resolve_crb_repo() {
-  if [[ "${PKG_MANAGER}" != "yum" || "${DRY_RUN}" == "true" ]]; then
+  if [[ "${PKG_MANAGER}" != "yum" || "${DO_INSTALL}" != "true" ]]; then
+    return 0
+  fi
+  if [[ "${DRY_RUN}" == "true" && -n "${DISTRO_OVERRIDE}" ]]; then
     return 0
   fi
   if [[ -z "${CRB_REPO}" || "${CRB_REPO}" == "-" ]]; then
@@ -516,12 +530,14 @@ resolve_crb_repo() {
     return 0
   fi
 
-  if printf '%s\n' "${repo_ids}" | grep -qxF -- "${CRB_REPO}"; then
+  if grep -qxF -- "${CRB_REPO}" <<< "${repo_ids}"; then
     return 0
   fi
 
   local cand=""
   local exact_candidates=(
+    "rhel-${OS_MAJOR}-for-${CPU_ARCH}-codeready-builder-rhui-rpms"
+    "rhel-${OS_MAJOR}-for-${CPU_ARCH}-codeready-builder-rpms"
     "codeready-builder-for-rhel-${OS_MAJOR}-${CPU_ARCH}-rpms"
     "codeready-builder-for-rhel-${OS_MAJOR}-${CPU_ARCH}-rhui-rpms"
     "crb"
@@ -530,23 +546,32 @@ resolve_crb_repo() {
     "PowerTools"
   )
   for cand in "${exact_candidates[@]}"; do
-    if printf '%s\n' "${repo_ids}" | grep -qxF -- "${cand}"; then
+    if grep -qxF -- "${cand}" <<< "${repo_ids}"; then
       log_info "Using CRB/CodeReady repository '${cand}' (default '${CRB_REPO}' not present)."
       CRB_REPO="${cand}"
       return 0
     fi
   done
 
+  local fallback_pool=""
+  fallback_pool=$(grep -iE 'codeready-builder' <<< "${repo_ids}" | \
+    grep -iE "(^|[-_])rhel-${OS_MAJOR}([-_]|$)" | \
+    grep -ivE '(debug|source)' || true)
+  local preferred_pool=""
+  preferred_pool=$(grep -ivE '(^|[-_])(eus|e4s|aus|beta)([-_]|$)' <<< "${fallback_pool}" || true)
+
   local matched=""
-  matched=$(printf '%s\n' "${repo_ids}" | \
-    grep -iE 'codeready-builder' | \
-    grep -ivE '(debug|source)' | \
-    grep -F -- "${CPU_ARCH}" | head -n 1 || true)
-  if [[ -z "${matched}" ]]; then
-    matched=$(printf '%s\n' "${repo_ids}" | \
-      grep -iE 'codeready-builder' | \
-      grep -ivE '(debug|source)' | head -n 1 || true)
-  fi
+  local pool=""
+  for pool in "${preferred_pool}" "${fallback_pool}"; do
+    [[ -n "${pool}" ]] || continue
+    matched=$(grep -F -- "${CPU_ARCH}" <<< "${pool}" | head -n 1 || true)
+    if [[ -z "${matched}" ]]; then
+      matched=$(head -n 1 <<< "${pool}" || true)
+    fi
+    if [[ -n "${matched}" ]]; then
+      break
+    fi
+  done
   if [[ -n "${matched}" ]]; then
     log_info "Using CRB/CodeReady repository '${matched}' (default '${CRB_REPO}' not present)."
     CRB_REPO="${matched}"
@@ -732,6 +757,8 @@ install_apt_ar_keyring() {
   local armored_key="${tmp_dir}/repo-signing-key.asc"
   local dearmored_key="${tmp_dir}/repo-signing-key.gpg"
 
+  # Fetch the signing key live over HTTPS rather than embedding key bytes so
+  # Artifact Registry key rotations do not break the script (requires curl/wget).
   if command -v curl >/dev/null 2>&1; then
     run_cmd curl -fsSL "${key_url}" -o "${armored_key}"
   elif command -v wget >/dev/null 2>&1; then
@@ -923,9 +950,14 @@ rpm_query_installed_evr() {
   if ! raw=$(rpm -q --queryformat '%{EPOCH}|%{VERSION}-%{RELEASE}\n' "${query_target}" 2>/dev/null); then
     return 1
   fi
-  local first_line="${raw%%$'\n'*}"
-  local ep="${first_line%%|*}"
-  local vr="${first_line#*|}"
+  if [[ "${raw}" == *$'\n'* ]]; then
+    local dup_summary=""
+    dup_summary=$(printf '%s\n' "${raw}" | tr '\n' ',' | sed 's/,$//')
+    log_error "Multiple installed RPM instances found for '${query_target}' (${dup_summary}); resolve duplicate RPMs before continuing."
+    return 2
+  fi
+  local ep="${raw%%|*}"
+  local vr="${raw#*|}"
   if [[ -z "${ep}" || "${ep}" == "(none)" ]]; then
     ep="0"
   fi
@@ -1122,7 +1154,32 @@ print(rpm.labelCompare((ep1, v1, r1), (ep2, v2, r2)))
   [[ "${cmp}" == "1" ]]
 }
 
+# Parses an epoch-qualified NEVRA (name-epoch:version-release.arch) into
+# PARSED_RPM_NAME, PARSED_RPM_ARCH, and PARSED_RPM_EVR. Returns 1 if no epoch
+# delimiter (':') is present.
+parse_yum_nevra() {
+  local nevra="$1"
+  [[ "${nevra}" == *:* ]] || return 1
+  local before_colon="${nevra%%:*}"
+  local after_colon="${nevra#*:}"
+  PARSED_RPM_NAME="${before_colon%-*}"
+  local pkg_epoch="${before_colon##*-}"
+  local pkg_vr="${after_colon%.*}"
+  PARSED_RPM_ARCH="${after_colon##*.}"
+  PARSED_RPM_EVR="${pkg_epoch}:${pkg_vr}"
+}
+
 # Usage: dnf_install_exact_targets <dnf_flags...> --targets <nevras...> [--extras <pkgs...>]
+# Plain `dnf install <NEVRA>` is insufficient when replacing a higher-EVR
+# installed package (e.g., Rocky Linux 10 BaseOS Epoch-1 rdma-core -> Artifact
+# Registry Epoch-0, or pinned downgrades): DNF `install` refuses to downgrade
+# (exiting 0 with "Nothing to do" or failing under best=True), whereas
+# `dnf downgrade` skips packages not yet installed. We keep separate downgrade
+# and install transactions because `dnf shell` was removed in DNF5 (Rocky 10)
+# while `dnf do` does not exist in DNF4 (Rocky 8/9). `--allowerasing` is
+# restricted to `dnf downgrade` (needed for cross-epoch dependency replacement)
+# and omitted from `dnf install` so normal installs/upgrades never unexpectedly
+# erase dependent packages.
 dnf_install_exact_targets() {
   local dnf_flags=()
   local exact_targets=()
@@ -1158,20 +1215,18 @@ dnf_install_exact_targets() {
   local install_targets=()
   local nevra=""
   for nevra in "${exact_targets[@]+"${exact_targets[@]}"}"; do
-    if [[ "${nevra}" != *:* ]]; then
+    if ! parse_yum_nevra "${nevra}"; then
       install_targets+=("${nevra}")
       continue
     fi
-    local before_colon="${nevra%%:*}"
-    local after_colon="${nevra#*:}"
-    local pkg_name="${before_colon%-*}"
-    local pkg_epoch="${before_colon##*-}"
-    local pkg_vr="${after_colon%.*}"
-    local pkg_arch="${after_colon##*.}"
-    local target_evr="${pkg_epoch}:${pkg_vr}"
+    local pkg_name="${PARSED_RPM_NAME}"
+    local pkg_arch="${PARSED_RPM_ARCH}"
+    local target_evr="${PARSED_RPM_EVR}"
 
     local installed_evr=""
-    if installed_evr=$(rpm_query_installed_evr "${pkg_name}" "${pkg_arch}"); then
+    local query_rc=0
+    installed_evr=$(rpm_query_installed_evr "${pkg_name}" "${pkg_arch}") || query_rc=$?
+    if [[ "${query_rc}" -eq 0 ]]; then
       if [[ "${installed_evr}" == "${target_evr}" ]]; then
         continue
       elif rpm_evr_gt "${installed_evr}" "${target_evr}"; then
@@ -1179,6 +1234,8 @@ dnf_install_exact_targets() {
       else
         install_targets+=("${nevra}")
       fi
+    elif [[ "${query_rc}" -eq 2 ]]; then
+      return 1
     else
       install_targets+=("${nevra}")
     fi
@@ -1193,11 +1250,11 @@ dnf_install_exact_targets() {
       log_info "All target RPM packages are already installed at the exact requested versions."
     fi
   else
-    log_info "Downgrading installed RPM package(s) to target versions: ${downgrade_targets[*]}"
+    log_warn "Downgrading installed RPM package(s) with --allowerasing (review DNF transaction output for any removed dependent packages): ${downgrade_targets[*]}"
     run_cmd dnf -y "${dnf_flags[@]+"${dnf_flags[@]}"}" downgrade --allowerasing \
       "${downgrade_targets[@]}"
     if [[ ${#install_targets[@]} -gt 0 || ${#extra_pkgs[@]} -gt 0 ]]; then
-      run_cmd dnf -y "${dnf_flags[@]+"${dnf_flags[@]}"}" install --allowerasing \
+      run_cmd dnf -y "${dnf_flags[@]+"${dnf_flags[@]}"}" install \
         "${install_targets[@]+"${install_targets[@]}"}" \
         "${extra_pkgs[@]+"${extra_pkgs[@]}"}"
     fi
@@ -1205,14 +1262,10 @@ dnf_install_exact_targets() {
 
   local verify_failed="false"
   for nevra in "${exact_targets[@]+"${exact_targets[@]}"}"; do
-    [[ "${nevra}" == *:* ]] || continue
-    local before_colon="${nevra%%:*}"
-    local after_colon="${nevra#*:}"
-    local pkg_name="${before_colon%-*}"
-    local pkg_epoch="${before_colon##*-}"
-    local pkg_vr="${after_colon%.*}"
-    local pkg_arch="${after_colon##*.}"
-    local target_evr="${pkg_epoch}:${pkg_vr}"
+    parse_yum_nevra "${nevra}" || continue
+    local pkg_name="${PARSED_RPM_NAME}"
+    local pkg_arch="${PARSED_RPM_ARCH}"
+    local target_evr="${PARSED_RPM_EVR}"
 
     local actual_evr=""
     actual_evr=$(rpm_query_installed_evr "${pkg_name}" "${pkg_arch}" || true)
@@ -1245,7 +1298,7 @@ verify_dkms_modules() {
   local missing=()
   local mod=""
   for mod in "$@"; do
-    if ! printf '%s\n' "${status_out}" | grep -qE "^${mod}(-dkms)?[,/].*,[[:space:]]*${kver_re}(,[^:]*)?:[[:space:]]*installed([[:space:]]|$)"; then
+    if ! grep -qE "^${mod}(-dkms)?[,/].*,[[:space:]]*${kver_re}(,[^:]*)?:[[:space:]]*installed([[:space:]]|$)" <<< "${status_out}"; then
       missing+=("${mod}")
     fi
   done
@@ -1259,6 +1312,7 @@ verify_dkms_modules() {
     for mod in "${missing[@]}"; do
       log_error "Check DKMS build logs under /var/lib/dkms/${mod}*/ (e.g., build/make.log)."
     done
+    log_error "Fix the DKMS build issue (e.g., install matching kernel headers for ${kver}) and re-run this script to complete module configuration."
     return 1
   fi
   log_info "Verified DKMS modules installed for kernel ${kver}: $*"
