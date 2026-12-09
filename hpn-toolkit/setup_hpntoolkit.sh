@@ -373,7 +373,12 @@ detect_distro() {
   fi
 
   if ! lookup_distro_table "${candidate}"; then
-    log_error "Unsupported distribution '${candidate}'. Supported: rocky-linux-{8,9,10}, ubuntu-{2204,2404,2604}, debian-{10,11,12,13}."
+    local supported=""
+    local row=""
+    for row in "${DISTRO_TABLE[@]}"; do
+      supported+="${supported:+, }${row%%|*}"
+    done
+    log_error "Unsupported distribution '${candidate}'. Supported: ${supported}."
     exit 1
   fi
 
@@ -456,8 +461,8 @@ resolve_doca_provider_version() {
   case "${clean_ver}" in
     2601*|26.01*) printf '61.1-1' ;;
     2604*|26.04*) printf '63.1-1' ;;
-    2607*|26.07*) printf '64.0-1' ;;
-    2610*|26.10*) printf '64.0-1' ;;
+    2607*|26.07*) printf '64.0' ;;
+    2610*|26.10*) printf '64.0' ;;
     "") ;;
     *)
       log_warn "Unrecognized DOCA libibverbs version '${ibv_ver}'; falling back to latest ibverbs-providers-irdma-doca (use --rdmacore-version to pin explicitly)."
