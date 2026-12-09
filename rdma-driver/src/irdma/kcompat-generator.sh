@@ -229,8 +229,8 @@ function gen-rdma() {
 	iv='include/rdma/ib_verbs.h'
 	local um_has
 	gen HAVE_IB_UMEM_SG_HEAD if struct ib_umem matches sg_head in "$um"
-	# Anchor #include_next (stricter than kcompat-lib.sh) so comments mentioning
-	# include_next do not leak host KSRC_ADDTL headers into standalone OFED trees.
+	# Keep ib_umem.h and iter.h checks in the same tree for standalone OFED
+	# headers so host KSRC_ADDTL does not leak in when iter.h is absent.
 	if [ -e "$um" ] && ! grep -qE '^[[:space:]]*#[[:space:]]*include_next' "$um"; then
 		um_has="$(KSRC_ADDTL=""; find-fun-decl __rdma_umem_block_iter_next "$um")"
 		if [ -z "$um_has" ]; then
