@@ -33,8 +33,11 @@ esac
 
 case "$1" in
 	configure)
-		# 3. Update depmod and initramfs
+		# 3. Update depmod, udev rules, and initramfs
 		/sbin/depmod -a > //dev/null 2>&1 || true
+		if [ -d /run/udev ] && command -v udevadm >/dev/null 2>&1; then
+			udevadm control --reload >/dev/null 2>&1 || true
+		fi
 		if [ -x /usr/sbin/update-initramfs ]; then
 			echo "Updating initramfs, please reboot after package installation"
 			dpkg-trigger --no-await update-initramfs

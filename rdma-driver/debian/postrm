@@ -15,6 +15,10 @@ case "$1" in
             depmod -a > /dev/null 2>&1 || true
         fi
 
+        if [ -d /run/udev ] && command -v udevadm >/dev/null 2>&1; then
+            udevadm control --reload >/dev/null 2>&1 || true
+        fi
+
         # 2. Trigger Initramfs update
         # We use a trigger instead of a manual run. This ensures that if 
         # the user is removing multiple drivers, the initrd is only rebuilt once.

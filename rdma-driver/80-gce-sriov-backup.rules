@@ -1,0 +1,4 @@
+# Backup SR-IOV enablement when 75-gce-network.rules is absent or left sriov_numvfs at 0.
+# Uses parent PCI device attributes and BDF ($id) so it stays valid even if
+# gce-nic-naming in 75-gce-network.rules renamed the netdev in-place during the same uevent.
+SUBSYSTEM=="net", ACTION=="add", SUBSYSTEMS=="pci", DRIVERS=="idpf", ATTRS{vendor}=="0x8086", ATTRS{device}=="0x1452", ATTRS{sriov_totalvfs}!="0", ATTRS{sriov_numvfs}=="0", TEST!="/sys/bus/pci/devices/$id/virtfn0", RUN+="/bin/sh -c 'echo $attr{sriov_totalvfs} > /sys/bus/pci/devices/$id/sriov_numvfs'"
