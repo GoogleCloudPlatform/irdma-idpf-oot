@@ -10,7 +10,7 @@ libraries on Google Compute Engine VMs.
 | Distribution | Architectures |
 | :--- | :--- |
 | Rocky Linux 8, 9, 10 | `x86_64`, `aarch64` |
-| Ubuntu 22.04, 24.04 | `x86_64`, `aarch64` |
+| Ubuntu 22.04, 24.04, 26.04 | `x86_64`, `aarch64` |
 | Debian 10 | `x86_64` |
 | Debian 11, 12, 13 | `x86_64`, `aarch64` |
 

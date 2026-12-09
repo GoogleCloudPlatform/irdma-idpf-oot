@@ -23,6 +23,7 @@ readonly DISTRO_TABLE=(
   "rocky-linux-10|rocky|10|yum|x86_64 aarch64|crb|irdma|-"
   "ubuntu-2204|ubuntu|22|apt|x86_64 aarch64|-|irdma-dkms|-"
   "ubuntu-2404|ubuntu|24|apt|x86_64 aarch64|-|irdma-dkms|-"
+  "ubuntu-2604|ubuntu|26|apt|x86_64 aarch64|-|irdma-dkms|-"
   "debian-10|debian|10|apt|x86_64|-|irdma-dkms|archive:buster:always"
   "debian-11|debian|11|apt|x86_64 aarch64|-|irdma-dkms|archive:bullseye:on-fail"
   "debian-12|debian|12|apt|x86_64 aarch64|-|irdma-dkms|-"
@@ -372,7 +373,7 @@ detect_distro() {
   fi
 
   if ! lookup_distro_table "${candidate}"; then
-    log_error "Unsupported distribution '${candidate}'. Supported: rocky-linux-{8,9,10}, ubuntu-{2204,2404}, debian-{10,11,12,13}."
+    log_error "Unsupported distribution '${candidate}'. Supported: rocky-linux-{8,9,10}, ubuntu-{2204,2404,2604}, debian-{10,11,12,13}."
     exit 1
   fi
 
