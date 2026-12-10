@@ -10,7 +10,7 @@ libraries on Google Compute Engine VMs.
 | Distribution | Architectures |
 | :--- | :--- |
 | Rocky Linux 8, 9, 10 | `x86_64`, `aarch64` |
-| Ubuntu 22.04, 24.04 | `x86_64`, `aarch64` |
+| Ubuntu 22.04, 24.04, 26.04 | `x86_64`, `aarch64` |
 | Debian 10 | `x86_64` |
 | Debian 11, 12, 13 | `x86_64`, `aarch64` |
 
@@ -72,12 +72,12 @@ activate the updated drivers.
 ## Repository Signature Verification
 
 For APT repositories, Artifact Registry metadata is verified using Google Cloud's
-Artifact Registry signing key (`https://us-apt.pkg.dev/doc/repo-signing-key.gpg`)
-installed at `/usr/share/keyrings/hpn-toolkit-ar.gpg` and referenced via
-`[signed-by=...]`. For YUM/DNF repositories, `repo_gpgcheck=0` is used over
-HTTPS per Google Cloud Artifact Registry RPM repository configuration guidance
-(YUM `repo_gpgcheck=1` is not supported by Artifact Registry and fails on Rocky
-Linux 10).
+Artifact Registry signing key (`https://us-apt.pkg.dev/doc/repo-signing-key.gpg`),
+fetched over HTTPS (requires `curl` or `wget`), installed at
+`/usr/share/keyrings/hpn-toolkit-ar.gpg`, and referenced via `[signed-by=...]`.
+For YUM/DNF repositories, `repo_gpgcheck=0` is used over HTTPS per Google Cloud
+Artifact Registry RPM repository configuration guidance (YUM `repo_gpgcheck=1` is
+not supported by Artifact Registry and fails on Rocky Linux 10).
 
 ## License
 
