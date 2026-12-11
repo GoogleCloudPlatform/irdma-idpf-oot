@@ -685,7 +685,7 @@ EOF
   fi
 
   log_info "Configuring https://archive.debian.org repositories for EOL ${OS_SUFFIX} (${eol_suite})..."
-  backup_file_once "/etc/apt/sources.list" "/etc/apt/sources.list.gofed.bak"
+  backup_file_once "/etc/apt/sources.list" "/etc/apt/sources.list.hpn-toolkit.bak"
   write_file "/etc/apt/sources.list" "${archive_sources}"
 }
 
@@ -751,7 +751,7 @@ install_apt_ar_keyring() {
   fi
 
   local tmp_dir=""
-  tmp_dir=$(mktemp -d /tmp/gofed_ar_key.XXXXXX)
+  tmp_dir=$(mktemp -d /tmp/hpn_toolkit_ar_key.XXXXXX)
   register_cleanup_path "${tmp_dir}"
 
   local armored_key="${tmp_dir}/repo-signing-key.asc"
@@ -791,16 +791,16 @@ configure_repositories() {
   if [[ "${PKG_MANAGER}" == "apt" ]]; then
     wait_for_apt_lock
     install_apt_ar_keyring
-    write_file "/etc/apt/apt.conf.d/99gofed-retries" "$(cat <<'EOF'
+    write_file "/etc/apt/apt.conf.d/99hpn-toolkit-retries" "$(cat <<'EOF'
 Acquire::Retries "3";
 Acquire::http::Timeout "30";
 Acquire::https::Timeout "30";
 EOF
 )"
-    write_file "/etc/apt/sources.list.d/gofed-${AR_REPO}.list" \
+    write_file "/etc/apt/sources.list.d/hpn-toolkit-${AR_REPO}.list" \
       "deb [signed-by=${APT_AR_KEYRING}] https://${AR_LOCATION}-apt.pkg.dev/projects/${AR_PROJECT} ${AR_REPO} main"
     run_cmd env NEEDRESTART_MODE=l DEBIAN_FRONTEND=noninteractive apt-get update \
-      -o "Dir::Etc::sourcelist=sources.list.d/gofed-${AR_REPO}.list" \
+      -o "Dir::Etc::sourcelist=sources.list.d/hpn-toolkit-${AR_REPO}.list" \
       -o "Dir::Etc::sourceparts=-" \
       -o "APT::Get::List-Cleanup=0" || return $?
     if [[ "${DO_INSTALL}" == "true" ]]; then
@@ -811,7 +811,7 @@ EOF
     # Artifact Registry does not support YUM repo_gpgcheck=1 (fails on Rocky
     # Linux 10 with 'repomd.xml GPG signature verification error: Bad PGP
     # signature'); transport integrity is enforced over HTTPS.
-    write_file "/etc/yum.repos.d/gofed-${AR_REPO}.repo" "$(cat <<EOF
+    write_file "/etc/yum.repos.d/hpn-toolkit-${AR_REPO}.repo" "$(cat <<EOF
 [${AR_REPO}]
 name=HPN Toolkit Artifact Registry (${AR_REPO})
 baseurl=https://${AR_LOCATION}-yum.pkg.dev/projects/${AR_PROJECT}/${AR_REPO}
@@ -1394,11 +1394,11 @@ install_kernel_drivers() {
     fi
 
     if [[ "${CPU_ARCH}" == "aarch64" ]]; then
-      local rpm_tmp_dir="/tmp/gofed_ar_rpms.XXXXXX"
+      local rpm_tmp_dir="/tmp/hpn_toolkit_ar_rpms.XXXXXX"
       if [[ "${DRY_RUN}" == "true" ]]; then
-        printf '[DRY-RUN] mktemp -d /tmp/gofed_ar_rpms.XXXXXX\n'
+        printf '[DRY-RUN] mktemp -d /tmp/hpn_toolkit_ar_rpms.XXXXXX\n'
       else
-        rpm_tmp_dir=$(mktemp -d /tmp/gofed_ar_rpms.XXXXXX)
+        rpm_tmp_dir=$(mktemp -d /tmp/hpn_toolkit_ar_rpms.XXXXXX)
         register_cleanup_path "${rpm_tmp_dir}"
       fi
       run_cmd dnf -y --disableexcludes=all --disablerepo="*" --enablerepo="${AR_REPO}" \
@@ -1554,7 +1554,7 @@ reload_and_verify_modules() {
     fi
   fi
 
-  write_file "/etc/security/limits.d/99-gofed-rdma.conf" "$(cat <<'EOF'
+  write_file "/etc/security/limits.d/99-hpn-toolkit-rdma.conf" "$(cat <<'EOF'
 * soft memlock unlimited
 * hard memlock unlimited
 EOF
