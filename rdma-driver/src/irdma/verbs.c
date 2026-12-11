@@ -3091,7 +3091,7 @@ struct irdma_mr *irdma_alloc_iwmr(struct ib_umem *region,
 #endif
 #ifdef SET_BEST_PAGE_SZ_V2
 	pgsz_bitmap = (reg_type == IRDMA_MEMREG_TYPE_MEM) ?
-		iwdev->rf->sc_dev.hw_attrs.page_size_cap : PAGE_SIZE;
+		iwdev->rf->sc_dev.hw_attrs.page_size_cap : SZ_4K;
 
 	iwmr->page_size = ib_umem_find_best_pgsz(region, pgsz_bitmap, virt);
 	if (unlikely(!iwmr->page_size)) {
@@ -4918,6 +4918,48 @@ void irdma_port_ibevent(struct irdma_device *iwdev)
 }
 
 /**
+ * irdma_flush_kernel_qps - flush kernel QPs during device reset
+ * @iwdev: irdma device
+ */
+static void irdma_flush_kernel_qps(struct irdma_device *iwdev)
+{
+	struct irdma_pci_f *rf = iwdev->rf;
+	struct irdma_qp *iwqp;
+	unsigned long flags;
+	u32 i;
+
+#ifdef HAVE_XARRAY
+	xa_lock_irqsave(&rf->qp_xa, flags);
+#else
+	spin_lock_irqsave(&rf->qptable_lock, flags);
+#endif
+	for_each_set_bit(i, rf->allocated_qps, rf->max_qp) {
+#ifdef HAVE_XARRAY
+		iwqp = xa_load(&rf->qp_xa, i);
+#else
+		iwqp = rf->qp_table[i];
+#endif
+		if (!iwqp || iwqp->user_mode ||
+		    iwqp->sc_qp.qp_uk.destroy_pending)
+			continue;
+
+		atomic_set(&iwqp->flush_issued, 1);
+		/* Same as irdma_sched_qp_flush_work(), which can't be used
+		 * here: it may call irdma_qp_rem_ref(), which takes this lock.
+		 */
+		refcount_inc(&iwqp->refcnt);
+		if (mod_delayed_work(iwqp->iwdev->cleanup_wq, &iwqp->dwork_flush,
+				     msecs_to_jiffies(IRDMA_FLUSH_DELAY_MS)))
+			refcount_dec(&iwqp->refcnt);
+	}
+#ifdef HAVE_XARRAY
+	xa_unlock_irqrestore(&rf->qp_xa, flags);
+#else
+	spin_unlock_irqrestore(&rf->qptable_lock, flags);
+#endif
+}
+
+/**
  * irdma_ib_unregister_device - unregister rdma device from IB
  * core
  * @iwdev: irdma device
@@ -4926,6 +4968,8 @@ void irdma_ib_unregister_device(struct irdma_device *iwdev)
 {
 	iwdev->iw_status = 0;
 	irdma_port_ibevent(iwdev);
+	if (iwdev->rf->reset)
+		irdma_flush_kernel_qps(iwdev);
 	ib_unregister_device(&iwdev->ibdev);
 #ifndef NETDEV_TO_IBDEV_SUPPORT
 	dev_put(iwdev->netdev);
