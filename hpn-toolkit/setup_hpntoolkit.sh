@@ -685,7 +685,7 @@ EOF
   fi
 
   log_info "Configuring https://archive.debian.org repositories for EOL ${OS_SUFFIX} (${eol_suite})..."
-  backup_file_once "/etc/apt/sources.list" "/etc/apt/sources.list.gofed.bak"
+  backup_file_once "/etc/apt/sources.list" "/etc/apt/sources.list.hpn-toolkit.bak"
   write_file "/etc/apt/sources.list" "${archive_sources}"
 }
 
@@ -751,7 +751,7 @@ install_apt_ar_keyring() {
   fi
 
   local tmp_dir=""
-  tmp_dir=$(mktemp -d /tmp/gofed_ar_key.XXXXXX)
+  tmp_dir=$(mktemp -d /tmp/hpn_toolkit_ar_key.XXXXXX)
   register_cleanup_path "${tmp_dir}"
 
   local armored_key="${tmp_dir}/repo-signing-key.asc"
@@ -787,20 +787,108 @@ install_apt_ar_keyring() {
   log_info "Installed Artifact Registry GPG keyring to ${APT_AR_KEYRING}"
 }
 
+# Remove superseded single-entry APT .list files targeting the same Artifact
+# Registry project and repository so re-running after a filename change does not
+# leave duplicate or conflicting Trusted/Signed-By definitions.
+remove_superseded_apt_repo_files() {
+  local sources_dir="${APT_SOURCES_DIR:-/etc/apt/sources.list.d}"
+  local target_file="${sources_dir}/hpn-toolkit-${AR_REPO}.list"
+  if [[ ! -d "${sources_dir}" ]]; then
+    return 0
+  fi
+
+  local loc_re=""
+  local proj_re=""
+  local repo_re=""
+  loc_re=$(escape_ere "${AR_LOCATION}")
+  proj_re=$(escape_ere "${AR_PROJECT}")
+  repo_re=$(escape_ere "${AR_REPO}")
+  local url_re="^[[:space:]]*deb[[:space:]]+(\\[[^]]+\\][[:space:]]+)?(ar\\+)?https://${loc_re}-apt\\.pkg\\.dev/projects/${proj_re}/?[[:space:]]+${repo_re}([[:space:]]|$)"
+
+  local candidate=""
+  for candidate in "${sources_dir}"/*.list; do
+    [[ -f "${candidate}" && ! -L "${candidate}" ]] || continue
+    [[ "${candidate}" != "${target_file}" ]] || continue
+    local active_line=""
+    local line_count=0
+    local line=""
+    while IFS= read -r line || [[ -n "${line}" ]]; do
+      line="${line%$'\r'}"
+      if [[ "${line}" =~ ^[[:space:]]*(#|$) ]]; then
+        continue
+      fi
+      line_count=$((line_count + 1))
+      active_line="${line}"
+    done < "${candidate}"
+    if (( line_count == 1 )) && [[ "${active_line}" =~ ${url_re} ]]; then
+      log_info "Removing superseded APT repository file: ${candidate}"
+      run_cmd rm -f -- "${candidate}"
+    fi
+  done
+}
+
+# Remove superseded single-section YUM .repo files targeting the same Artifact
+# Registry project and repository so an older filename cannot shadow
+# hpn-toolkit-${AR_REPO}.repo or trigger duplicate repo warnings.
+remove_superseded_yum_repo_files() {
+  local repos_dir="${YUM_REPOS_DIR:-/etc/yum.repos.d}"
+  local target_file="${repos_dir}/hpn-toolkit-${AR_REPO}.repo"
+  if [[ ! -d "${repos_dir}" ]]; then
+    return 0
+  fi
+
+  local loc_re=""
+  local proj_re=""
+  local repo_re=""
+  loc_re=$(escape_ere "${AR_LOCATION}")
+  proj_re=$(escape_ere "${AR_PROJECT}")
+  repo_re=$(escape_ere "${AR_REPO}")
+  local url_re="^[[:space:]]*baseurl[[:space:]]*=[[:space:]]*(ar\\+)?https://${loc_re}-yum\\.pkg\\.dev/projects/${proj_re}/${repo_re}/?[[:space:]]*$"
+
+  local candidate=""
+  for candidate in "${repos_dir}"/*.repo; do
+    [[ -f "${candidate}" && ! -L "${candidate}" ]] || continue
+    [[ "${candidate}" != "${target_file}" ]] || continue
+    local section_count=0
+    local baseurl_count=0
+    local matched_url="false"
+    local line=""
+    while IFS= read -r line || [[ -n "${line}" ]]; do
+      line="${line%$'\r'}"
+      if [[ "${line}" =~ ^[[:space:]]*(#|;|$) ]]; then
+        continue
+      fi
+      if [[ "${line}" =~ ^[[:space:]]*\[[^]]+\][[:space:]]*$ ]]; then
+        section_count=$((section_count + 1))
+      elif [[ "${line}" =~ ^[[:space:]]*baseurl[[:space:]]*= ]]; then
+        baseurl_count=$((baseurl_count + 1))
+        if [[ "${line}" =~ ${url_re} ]]; then
+          matched_url="true"
+        fi
+      fi
+    done < "${candidate}"
+    if (( section_count == 1 && baseurl_count == 1 )) && [[ "${matched_url}" == "true" ]]; then
+      log_info "Removing superseded YUM repository file: ${candidate}"
+      run_cmd rm -f -- "${candidate}"
+    fi
+  done
+}
+
 configure_repositories() {
   if [[ "${PKG_MANAGER}" == "apt" ]]; then
     wait_for_apt_lock
     install_apt_ar_keyring
-    write_file "/etc/apt/apt.conf.d/99gofed-retries" "$(cat <<'EOF'
+    write_file "/etc/apt/apt.conf.d/99hpn-toolkit-retries" "$(cat <<'EOF'
 Acquire::Retries "3";
 Acquire::http::Timeout "30";
 Acquire::https::Timeout "30";
 EOF
 )"
-    write_file "/etc/apt/sources.list.d/gofed-${AR_REPO}.list" \
+    write_file "/etc/apt/sources.list.d/hpn-toolkit-${AR_REPO}.list" \
       "deb [signed-by=${APT_AR_KEYRING}] https://${AR_LOCATION}-apt.pkg.dev/projects/${AR_PROJECT} ${AR_REPO} main"
+    remove_superseded_apt_repo_files
     run_cmd env NEEDRESTART_MODE=l DEBIAN_FRONTEND=noninteractive apt-get update \
-      -o "Dir::Etc::sourcelist=sources.list.d/gofed-${AR_REPO}.list" \
+      -o "Dir::Etc::sourcelist=sources.list.d/hpn-toolkit-${AR_REPO}.list" \
       -o "Dir::Etc::sourceparts=-" \
       -o "APT::Get::List-Cleanup=0" || return $?
     if [[ "${DO_INSTALL}" == "true" ]]; then
@@ -811,7 +899,7 @@ EOF
     # Artifact Registry does not support YUM repo_gpgcheck=1 (fails on Rocky
     # Linux 10 with 'repomd.xml GPG signature verification error: Bad PGP
     # signature'); transport integrity is enforced over HTTPS.
-    write_file "/etc/yum.repos.d/gofed-${AR_REPO}.repo" "$(cat <<EOF
+    write_file "/etc/yum.repos.d/hpn-toolkit-${AR_REPO}.repo" "$(cat <<EOF
 [${AR_REPO}]
 name=HPN Toolkit Artifact Registry (${AR_REPO})
 baseurl=https://${AR_LOCATION}-yum.pkg.dev/projects/${AR_PROJECT}/${AR_REPO}
@@ -822,6 +910,7 @@ priority=1
 metadata_expire=0
 EOF
 )"
+    remove_superseded_yum_repo_files
     run_cmd dnf makecache -y --disablerepo="*" --enablerepo="${AR_REPO}" --refresh || return $?
   fi
 }
@@ -1394,11 +1483,11 @@ install_kernel_drivers() {
     fi
 
     if [[ "${CPU_ARCH}" == "aarch64" ]]; then
-      local rpm_tmp_dir="/tmp/gofed_ar_rpms.XXXXXX"
+      local rpm_tmp_dir="/tmp/hpn_toolkit_ar_rpms.XXXXXX"
       if [[ "${DRY_RUN}" == "true" ]]; then
-        printf '[DRY-RUN] mktemp -d /tmp/gofed_ar_rpms.XXXXXX\n'
+        printf '[DRY-RUN] mktemp -d /tmp/hpn_toolkit_ar_rpms.XXXXXX\n'
       else
-        rpm_tmp_dir=$(mktemp -d /tmp/gofed_ar_rpms.XXXXXX)
+        rpm_tmp_dir=$(mktemp -d /tmp/hpn_toolkit_ar_rpms.XXXXXX)
         register_cleanup_path "${rpm_tmp_dir}"
       fi
       run_cmd dnf -y --disableexcludes=all --disablerepo="*" --enablerepo="${AR_REPO}" \
@@ -1524,6 +1613,40 @@ has_irdma_ib_device() {
   return 1
 }
 
+# Trigger add uevents for Intel IDPF PFs (0x8086:0x1452) still at 0 VFs so
+# 75-gce-network.rules or the backup 80-gce-sriov-backup.rules packaged in
+# irdma-dkms/irdma enables VFs on BYOS images and CONFIG_IDPF=y kernels before
+# modprobe irdma without re-triggering non-IDPF NICs (e.g., CX-9) or existing
+# VFs.
+enable_idpf_sriov_fallback() {
+  local sys_net_dir="${SYSFS_NET_DIR:-/sys/class/net}"
+  local net_dir=""
+  local iface=""
+  local triggered="false"
+  local vendor=""
+  local dev_id=""
+  local numvfs=""
+  local totalvfs=""
+
+  run_cmd udevadm control --reload || true
+  for net_dir in "${sys_net_dir}"/*; do
+    [[ -e "${net_dir}/device/sriov_numvfs" ]] || continue
+    read -r vendor 2>/dev/null < "${net_dir}/device/vendor" || continue
+    read -r dev_id 2>/dev/null < "${net_dir}/device/device" || continue
+    [[ "${vendor}" == "0x8086" && "${dev_id}" == "0x1452" ]] || continue
+    read -r numvfs 2>/dev/null < "${net_dir}/device/sriov_numvfs" || continue
+    read -r totalvfs 2>/dev/null < "${net_dir}/device/sriov_totalvfs" || continue
+    if [[ "${numvfs}" == "0" && "${totalvfs}" =~ ^[0-9]+$ ]] && (( 10#${totalvfs} > 0 )); then
+      iface="${net_dir##*/}"
+      run_cmd udevadm trigger --action=add --subsystem-match=net --sysname-match="${iface}" || true
+      triggered="true"
+    fi
+  done
+  if [[ "${triggered}" == "true" ]]; then
+    run_cmd udevadm settle --timeout=10 || true
+  fi
+}
+
 reload_and_verify_modules() {
   local kver
   kver=$(uname -r)
@@ -1554,7 +1677,7 @@ reload_and_verify_modules() {
     fi
   fi
 
-  write_file "/etc/security/limits.d/99-gofed-rdma.conf" "$(cat <<'EOF'
+  write_file "/etc/security/limits.d/99-hpn-toolkit-rdma.conf" "$(cat <<'EOF'
 * soft memlock unlimited
 * hard memlock unlimited
 EOF
@@ -1579,6 +1702,7 @@ EOF
         log_info "IDPF has been enabled (in-tree kernel module on kernel ${kver})."
       fi
     fi
+    enable_idpf_sriov_fallback
     if has_component "irdma"; then
       run_cmd modprobe irdma
     fi
