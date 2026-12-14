@@ -86,7 +86,7 @@ function find-decl() {
 			if [ ! -e "${file}" ]; then
 				# file does not exist in compat, need to look for it in the kernel source
 				addtl_files+=("${KSRC_ADDTL-}/${file}")
-			elif grep -q "include_next" "${file}"; then
+			elif grep -qE '^[[:space:]]*#[[:space:]]*include_next' "${file}"; then
 				# file exists in compat, but includes the original hdr via include_next
 				addtl_files+=("${KSRC_ADDTL-}/${file}")
 			fi
