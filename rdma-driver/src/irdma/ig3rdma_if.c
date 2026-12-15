@@ -251,7 +251,7 @@ static void sleepable_ah_purge(struct irdma_device *iwdev)
 		iwdev->ah_list_cnt--;
 		iwdev->ah_deletion_list_cnt--;
 		list_del(&ah->node);
-		kfree(ah->parent_ah);
+		kfree(ah);
 	}
 	mutex_unlock(&iwdev->ah_tbl_lock);
 }
@@ -275,7 +275,7 @@ static void nosleep_ah_purge(struct irdma_device *iwdev)
 		iwdev->ah_nosleep_list_cnt--;
 		iwdev->ah_nosleep_deletion_list_cnt--;
 		list_del(&ah->node);
-		kfree(ah->parent_ah);
+		kfree(ah);
 	}
 	spin_unlock_irqrestore(&iwdev->ah_nosleep_tbl_lock, flags);
 }
@@ -313,7 +313,7 @@ static void ah_age_out(struct irdma_device *iwdev)
 			iwdev->ah_list_cnt--;
 			iwdev->ah_deletion_list_cnt--;
 			list_del(&ah->node);
-			kfree(ah->parent_ah);
+			kfree(ah);
 		}
 	}
 	mutex_unlock(&iwdev->ah_tbl_lock);
@@ -334,7 +334,7 @@ static void ah_age_out(struct irdma_device *iwdev)
 			iwdev->ah_nosleep_list_cnt--;
 			iwdev->ah_nosleep_deletion_list_cnt--;
 			list_del(&ah->node);
-			kfree(ah->parent_ah);
+			kfree(ah);
 		}
 	}
 	spin_unlock_irqrestore(&iwdev->ah_nosleep_tbl_lock, flags);

@@ -1,5 +1,5 @@
-# SPDX-License-Identifier: GPL-2.0 or Linux-OpenIB
 #!/bin/bash
+# SPDX-License-Identifier: GPL-2.0 or Linux-OpenIB
 # Copyright (c) 2015 - 2025 Intel Corporation
 
 print_usage() {
@@ -265,10 +265,33 @@ if [ "$USE_OFED" == "1" ]; then
 	fi
 
 	if [ -z "$OFED_VERSION_CODE" ]; then
-		# DOCA might add additional strings so cut might not work universally
-		RAW_VER=$(ofed_info | sed -E 's/.*-([0-9]+\.[0-9]+)-.*/\1/')
+		# DOCA might add additional strings so cut might not work universally.
+		# DOCA 3.6.0 removed ofed-scripts (ofed_info), so fall back to reading
+		# CONFIG_MLNX_DRIVER_VERSION from OFED_OPENIB_PATH's generated headers.
+		RAW_VER=""
+		if command -v ofed_info >/dev/null 2>&1; then
+			RAW_VER=$(ofed_info -s 2>/dev/null | sed -nE 's/.*-([0-9]+\.[0-9]+)-.*/\1/p' | head -n 1)
+		fi
+		if [ -z "$RAW_VER" ]; then
+			DRV_VER=""
+			if [ -f "$OFED_OPENIB_PATH/include/generated/autoconf.h" ]; then
+				DRV_VER=$(sed -nE 's/^#define[[:space:]]+CONFIG_MLNX_DRIVER_VERSION[[:space:]]+"([^"]+)".*/\1/p' "$OFED_OPENIB_PATH/include/generated/autoconf.h" | tail -n 1)
+			fi
+			if [ -z "$DRV_VER" ] && [ -f "$OFED_OPENIB_PATH/configure.mk.kernel" ]; then
+				DRV_VER=$(sed -nE 's/^CONFIG_MLNX_DRIVER_VERSION=(.+)/\1/p' "$OFED_OPENIB_PATH/configure.mk.kernel" | tail -n 1)
+			fi
+			if [[ "$DRV_VER" =~ ^([0-9]{2})([0-9]{2})\. ]]; then
+				RAW_VER="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}"
+			elif [[ "$DRV_VER" =~ ^([0-9]+\.[0-9]+)\. ]]; then
+				RAW_VER="${BASH_REMATCH[1]}"
+			fi
+		fi
+		if [[ ! "$RAW_VER" =~ ^[0-9]+\.[0-9]+$ ]]; then
+			echo "Failed to determine OFED version (ofed_info unavailable and CONFIG_MLNX_DRIVER_VERSION '${DRV_VER}' unrecognized in $OFED_OPENIB_PATH)"
+			exit 1
+		fi
 		IFS='.' read -r V1 V2 <<< "$RAW_VER"
-		OFED_VERSION_CODE=$(( ($V1 << 16) + ($V2 << 8) ))
+		OFED_VERSION_CODE=$(( (10#$V1 << 16) + (10#$V2 << 8) ))
 		if [ "$USE_MLNX_COMPAT" == "1" ]; then
 			OFED_VER_STR="-D__DOCA_OFED__ -D__DOCA_OFED_${V1}_${V2}__"
 		else

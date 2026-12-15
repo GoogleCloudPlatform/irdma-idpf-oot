@@ -288,8 +288,10 @@ static void idpf_tx_desc_rel_all(struct idpf_q_grp *q_grp)
 	for (i = 0; i < q_grp->num_txq_grp; i++) {
 		struct idpf_txq_group *txq_grp = &q_grp->txq_grps[i];
 
-		for (j = 0; j < txq_grp->num_txq; j++)
-			idpf_tx_desc_rel(txq_grp->txqs[j], true);
+		if (txq_grp->txqs) {
+			for (j = 0; j < txq_grp->num_txq; j++)
+				idpf_tx_desc_rel(txq_grp->txqs[j], true);
+		}
 
 		if (idpf_is_queue_model_split(q_grp->txq_model))
 			idpf_tx_desc_rel(txq_grp->complq, false);
@@ -1050,23 +1052,25 @@ static void idpf_txq_group_rel(struct idpf_q_grp *q_grp)
 	for (i = 0; i < q_grp->num_txq_grp; i++) {
 		struct idpf_txq_group *txq_grp = &q_grp->txq_grps[i];
 
-		for (j = 0; j < txq_grp->num_txq; j++) {
-			if (!txq_grp->txqs[j])
-				continue;
+		if (txq_grp->txqs) {
+			for (j = 0; j < txq_grp->num_txq; j++) {
+				if (!txq_grp->txqs[j])
+					continue;
 
-			if (txq_grp->txqs[j]->tx.refillq) {
-				kfree(txq_grp->txqs[j]->tx.refillq);
-				txq_grp->txqs[j]->tx.refillq = NULL;
+				if (txq_grp->txqs[j]->tx.refillq) {
+					kfree(txq_grp->txqs[j]->tx.refillq);
+					txq_grp->txqs[j]->tx.refillq = NULL;
+				}
+
+				xa_destroy(&txq_grp->txqs[j]->reinject_timers);
+
+				kfree(txq_grp->txqs[j]);
+				txq_grp->txqs[j] = NULL;
 			}
 
-			xa_destroy(&txq_grp->txqs[j]->reinject_timers);
-
-			kfree(txq_grp->txqs[j]);
-			txq_grp->txqs[j] = NULL;
+			kfree(txq_grp->txqs);
+			txq_grp->txqs = NULL;
 		}
-
-		kfree(txq_grp->txqs);
-		txq_grp->txqs = NULL;
 
 		if (!split)
 			continue;
@@ -1253,6 +1257,9 @@ static void idpf_rxq_sw_queue_rel(struct idpf_q_grp *q_grp, struct idpf_rxq_grou
 
 	for (i = 0; i < q_grp->num_bufqs_per_qgrp; i++) {
 		struct idpf_bufq_set *bufq_set = &rx_qgrp->splitq.bufq_sets[i];
+
+		if (!bufq_set->refillqs)
+			continue;
 
 		for (j = 0; j < bufq_set->num_refillqs; j++) {
 			kfree(bufq_set->refillqs[j].ring);

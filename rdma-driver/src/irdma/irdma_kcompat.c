@@ -1010,6 +1010,11 @@ static int irdma_create_ah_wait(struct irdma_pci_f *rf,
 			u64 tmp;
 			u64 curr_jiffies;
 
+			if (rf->reset) {
+				/* device is being reset, no completion will arrive */
+				timeout = true;
+				break;
+			}
 			irdma_cqp_ce_handler(rf, &rf->ccq.sc_cq);
 
 			curr_jiffies = get_jiffies_64();
@@ -1829,7 +1834,7 @@ err_ah_create:
 	if (ah->parent_ah) {
 		hash_del(&ah->parent_ah->list);
 		kfree(ah->parent_ah);
-		iwdev->ah_list_cnt--;
+		iwdev->ah_nosleep_list_cnt--;
 	}
 err_unlock:
 	spin_unlock_irqrestore(&iwdev->ah_nosleep_tbl_lock, flags);
@@ -2099,7 +2104,7 @@ err_ah_create:
 	if (ah->parent_ah) {
 		hash_del(&ah->parent_ah->list);
 		kfree(ah->parent_ah);
-		iwdev->ah_list_cnt--;
+		iwdev->ah_nosleep_list_cnt--;
 	}
 err_unlock:
 	spin_unlock_irqrestore(&iwdev->ah_nosleep_tbl_lock, flags);
@@ -2968,11 +2973,21 @@ int irdma_destroy_qp(struct ib_qp *ibqp)
 {
 	struct irdma_qp *iwqp = to_iwqp(ibqp);
 	struct irdma_device *iwdev = iwqp->iwdev;
+	unsigned long flags;
 	int status;
 
 	if (iwqp->sc_qp.qp_uk.destroy_pending)
 		goto free_rsrc;
+	/* Serialize with irdma_flush_kernel_qps() before cancelling flush work. */
+#ifdef HAVE_XARRAY
+	xa_lock_irqsave(&iwdev->rf->qp_xa, flags);
 	iwqp->sc_qp.qp_uk.destroy_pending = true;
+	xa_unlock_irqrestore(&iwdev->rf->qp_xa, flags);
+#else
+	spin_lock_irqsave(&iwdev->rf->qptable_lock, flags);
+	iwqp->sc_qp.qp_uk.destroy_pending = true;
+	spin_unlock_irqrestore(&iwdev->rf->qptable_lock, flags);
+#endif /* HAVE_XARRAY */
 
 	/* Decrement RoCE RTS QP count if it was incremented */
 	if (irdma_is_e830(&iwdev->rf->sc_dev) && iwqp->roce_rts_cnt_incr) {
@@ -2984,6 +2999,11 @@ int irdma_destroy_qp(struct ib_qp *ibqp)
 		irdma_modify_qp_to_err(&iwqp->sc_qp);
 
 	if (!iwqp->user_mode) {
+		/* Queued flush work holds a QP reference. During reset we don't
+		 * wait for references, so cancel it before the QP is freed.
+		 */
+		if (cancel_delayed_work_sync(&iwqp->dwork_flush))
+			irdma_qp_rem_ref(&iwqp->ibqp);
 		if (iwqp->iwscq) {
 			irdma_clean_cqes(iwqp, iwqp->iwscq);
 			if (iwqp->iwrcq != iwqp->iwscq)
@@ -3472,8 +3492,13 @@ int irdma_destroy_ah(struct ib_ah *ibah, u32 ah_flags)
 	struct irdma_device *iwdev = to_iwdev(ibah->device);
 	struct irdma_ah *ah = to_iwah(ibah);
 
-	if (!ah->parent_ah)
-		BUG();
+	if (!ah->parent_ah) {
+		irdma_ah_cqp_op(iwdev->rf, &ah->sc_ah, IRDMA_OP_AH_DESTROY,
+				false, NULL, ah);
+		irdma_free_rsrc(iwdev->rf, iwdev->rf->allocated_ahs,
+				ah->sc_ah.ah_info.ah_idx);
+		return 0;
+	}
 
 	if (ah->sleep)
 		irdma_destroy_sleepable_ah_delete(iwdev, ah);

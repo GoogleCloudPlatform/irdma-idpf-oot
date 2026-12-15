@@ -1,5 +1,5 @@
-# SPDX-License-Identifier: GPL-2.0 or Linux-OpenIB
 #!/bin/bash
+# SPDX-License-Identifier: GPL-2.0 or Linux-OpenIB
 
 
 
