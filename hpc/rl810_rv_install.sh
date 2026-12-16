@@ -55,7 +55,12 @@ set -e
 LIBFABRIC_VERSION=v2.5.0
 IEFS_KERNEL_UPDATES_VERSION=c9be17c
 IEFS_CHERRY_PICK_COMMITS=(
-	"8c31582ade608d2927d7faddb35d557fe25fa6f7"
+	"8c31582ade608d2927d7faddb35d557fe25fa6f7" # PR #9: skip freeing MR cache entries on insert / prefer active
+	"18fab5f01e6f32da901e6fbeef8ad1384ee5373e" # PR #11: clear sconn when kref_get_unless_zero() fails
+	"ddb545e78a4fcb1eadcd110b7b1e70895c1d5ae9" # PR #13: avoid dereferencing event->element.qp in rv_cq_event()
+	"7243eed5bfae3eac4718477addd7621c7045c079" # PR #14: ignore stale QP completions in rv_{rq,sq}_drain_done()
+	"ffa1e497d3bbea5adcfebf368fabcdb63f66aa10" # PR #12: check sconn->cm_id before ib_send_cm_dreq()
+	"c934ff2b82a05c051ad3168298d39e63a76e35ad" # PR #15: fix races between QP async drain timeout and late drain CQEs
 )
 
 BUILD_LIBFABRIC=true
