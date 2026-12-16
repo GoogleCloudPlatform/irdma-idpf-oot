@@ -3,8 +3,14 @@
 %:
 	dh $@ --with dkms
 
+override_dh_auto_clean:
+	# Skip probing Makefile, which requires kernel headers
+
 override_dh_auto_build:
 	# No build step needed for DKMS source delivery
+
+override_dh_auto_test:
+	# Skip probing Makefile, which regenerates kcompat_generated_defs.h
 
 override_dh_auto_install:
 	# Create the DKMS source directory
