@@ -12,7 +12,6 @@ Depends: dkms,
          findutils, 
          gawk, 
          bash, 
-         linux-headers-generic | linux-headers-686-pae | linux-headers-amd64 | linux-headers,
          ${misc:Depends}
 Provides: irdma-dkms
 Description: DKMS build of IRDMA Linux Driver
