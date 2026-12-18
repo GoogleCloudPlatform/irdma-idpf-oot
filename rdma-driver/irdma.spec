@@ -55,9 +55,15 @@ mkdir -p %{buildroot}/usr/src/%{name}-%{version}
 cp -r * %{buildroot}/usr/src/%{name}-%{version}
 rm -f %{buildroot}/usr/src/%{name}-%{version}/80-gce-sriov-backup.rules
 
-# Setup depmod.d override
+# Setup depmod.d override (sort after DOCA's zz01-mlnx-ofa_kernel-irdma.conf;
+# list weak-updates before extra because kmod applies the last override).
 mkdir -p %{buildroot}/etc/depmod.d/
-echo "override irdma * extra" >> %{buildroot}/etc/depmod.d/irdma.conf
+echo "override irdma * weak-updates" > %{buildroot}/etc/depmod.d/zz99-irdma.conf
+echo "override irdma * extra" >> %{buildroot}/etc/depmod.d/zz99-irdma.conf
+
+# Override DOCA-OFED's dummy irdma.ko (MODULE_VERSION 5.7) during DKMS install
+mkdir -p %{buildroot}%{_datadir}/dkms/modules_to_force_install
+echo "%{name}" > %{buildroot}%{_datadir}/dkms/modules_to_force_install/%{name}.force
 
 # Setup udev backup rule for BYOS SR-IOV detection
 install -D -m 644 80-gce-sriov-backup.rules %{buildroot}%{_udevrulesdir}/80-gce-sriov-backup.rules
@@ -66,7 +72,13 @@ cd %{buildroot}
 
 echo "/usr/src/%{name}-%{version}/*" \
 	>>%{_builddir}/%{name}-%{version}/file.list
-echo "/etc/depmod.d/irdma.conf" \
+echo "/etc/depmod.d/zz99-irdma.conf" \
+	>>%{_builddir}/%{name}-%{version}/file.list
+echo "%%dir %{_datadir}/dkms" \
+	>>%{_builddir}/%{name}-%{version}/file.list
+echo "%%dir %{_datadir}/dkms/modules_to_force_install" \
+	>>%{_builddir}/%{name}-%{version}/file.list
+echo "%{_datadir}/dkms/modules_to_force_install/%{name}.force" \
 	>>%{_builddir}/%{name}-%{version}/file.list
 echo "%{_udevrulesdir}/80-gce-sriov-backup.rules" \
 	>>%{_builddir}/%{name}-%{version}/file.list
