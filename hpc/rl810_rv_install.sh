@@ -61,6 +61,8 @@ IEFS_CHERRY_PICK_COMMITS=(
 	"7243eed5bfae3eac4718477addd7621c7045c079" # PR #14: ignore stale QP completions in rv_{rq,sq}_drain_done()
 	"ffa1e497d3bbea5adcfebf368fabcdb63f66aa10" # PR #12: check sconn->cm_id before ib_send_cm_dreq()
 	"c934ff2b82a05c051ad3168298d39e63a76e35ad" # PR #15: fix races between QP async drain timeout and late drain CQEs
+	"ce5e8e93360cd109c4554453bc40e1fedff0993a" # PR #17: exit non-zero in do-update-makerpm.sh when compat dir is missing
+	"8d348a029e44933def4d350fa0376dc719fcabd6" # PR #18: add RH98 and RH99 compat support (ib_dmah in reg_user_mr)
 )
 
 BUILD_LIBFABRIC=true
