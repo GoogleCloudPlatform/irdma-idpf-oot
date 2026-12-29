@@ -1,4 +1,5 @@
 Name: idpf-dkms
+%define module_name idpf
 Summary: DKMS build of Infrastructure Data Path Function Linux Driver
 Version: 2.9.0
 Release: 1
@@ -17,7 +18,7 @@ BuildRoot: %{_tmppath}/%{name}-%{version}-root
 %define _pcitable /usr/share/kudzu/pcitable /usr/share/hwdata/pcitable /dev/null
 %define pciids    %find %{_pciids}
 %define pcitable  %find %{_pcitable}
-Requires: kernel, findutils, gawk, bash, dkms, unifdef
+Requires: kernel, findutils, gawk, bash, dkms, unifdef, procps-ng
 
 %global __strip /bin/true
 
@@ -58,8 +59,8 @@ This package contains the Infrastructure Data Path Function Linux Driver.
 %install
 
 # Copy over source code
-mkdir -p %{buildroot}/usr/src/%{name}-%{version}
-cp -r * %{buildroot}/usr/src/%{name}-%{version}
+mkdir -p %{buildroot}/usr/src/%{module_name}-%{version}
+cp -r * %{buildroot}/usr/src/%{module_name}-%{version}
 
 # Setup depmod.d override
 mkdir -p %{buildroot}/etc/depmod.d/
@@ -67,7 +68,7 @@ echo "override idpf * extra" >> %{buildroot}/etc/depmod.d/idpf.conf
 
 cd %{buildroot}
 
-echo "/usr/src/%{name}-%{version}/*" \
+echo "/usr/src/%{module_name}-%{version}" \
 	>>%{_builddir}/%{name}-%{version}/file.list
 echo "/etc/depmod.d/idpf.conf" \
 	>>%{_builddir}/%{name}-%{version}/file.list
@@ -363,9 +364,18 @@ if [ "%{pcitable}" != "/dev/null" ]; then
 fi
 
 
-dkms add -m %{name} -v %{version} -q --rpm_safe_upgrade || :
-dkms build -m %{name} -v %{version} -q || :
-dkms install -m %{name} -v %{version} -q --force || :
+# Remove any legacy idpf-dkms DKMS registrations before installing idpf so
+# original_module archives the real in-tree module (not old OOT idpf.ko) and
+# old preun becomes a no-op during in-place upgrades.
+for _legacy_ver in $(dkms status -m %{name} 2>/dev/null | \
+	awk -F'[,:/]' '$1 == "%{name}" { gsub(/^[[:space:]]+|[[:space:]]+$/, "", $2); if ($2 != "") print $2 }' | \
+	sort -u); do
+	dkms remove -m %{name} -v "${_legacy_ver}" -q --all || :
+done
+
+dkms add -m %{module_name} -v %{version} -q --rpm_safe_upgrade || :
+dkms build -m %{module_name} -v %{version} -q --force || :
+dkms install -m %{module_name} -v %{version} -q --force || :
 
 uname -r | grep BOOT || /sbin/depmod -a > /dev/null 2>&1 || true
 
@@ -401,7 +411,57 @@ fi
 rm -rf /usr/local/share/%{name}
 
 
-dkms remove -m %{name} -v %{version} -q --all --rpm_safe_upgrade || :
+# During a downgrade to a legacy RPM (which registers -m idpf-dkms), legacy
+# post has already installed idpf-dkms on top of idpf (archiving idpf's
+# extra/idpf.ko into idpf-dkms/original_module). Temporarily uninstall
+# idpf-dkms before removing idpf, then reinstall idpf-dkms so original_module
+# archives the real in-tree module and extra/idpf.ko stays intact. Guard
+# against same-version and version-bump upgrades of this RPM.
+_downgrade_reinstall=""
+if [ "${1:-0}" -ge 1 ]; then
+	_same_ver_upgrade=0
+	for _lock in /tmp/dkms_rpm_safe_upgrade_lock."${PPID}".*; do
+		[ -f "${_lock}" ] || continue
+		if [ "$(head -n 1 "${_lock}" 2>/dev/null)" = "%{module_name}-%{version}" ]; then
+			_same_ver_upgrade=1
+			break
+		fi
+	done
+	_other_ver_active=$(dkms status -m %{module_name} 2>/dev/null | \
+		awk -F'[,:/]' -v cur="%{version}" '
+			$1 == "%{module_name}" {
+				v = $2; gsub(/^[[:space:]]+|[[:space:]]+$/, "", v)
+				if (v != "" && v != cur && $0 ~ /:[[:space:]]*installed([[:space:]]|$)/) { print v; exit }
+			}')
+	if [ "${_same_ver_upgrade}" -eq 0 ] && [ -z "${_other_ver_active}" ]; then
+		_legacy_installed=$(dkms status -m %{name} 2>/dev/null | \
+			awk -F'[,:/]' '
+				$1 == "%{name}" && $0 ~ /:[[:space:]]*installed([[:space:]]|$)/ {
+					v = $2; k = $3; a = $4
+					gsub(/^[[:space:]]+|[[:space:]]+$/, "", v)
+					gsub(/^[[:space:]]+|[[:space:]]+$/, "", k)
+					gsub(/^[[:space:]]+|[[:space:]]+$/, "", a)
+					if (v != "" && k != "" && a != "") print v "|" k "|" a
+				}')
+		for _entry in ${_legacy_installed}; do
+			_lv=$(echo "${_entry}" | cut -d'|' -f1)
+			_lk=$(echo "${_entry}" | cut -d'|' -f2)
+			_la=$(echo "${_entry}" | cut -d'|' -f3)
+			if dkms uninstall -m %{name} -v "${_lv}" -k "${_lk}" -a "${_la}" -q; then
+				_downgrade_reinstall="${_downgrade_reinstall} ${_entry}"
+			fi
+		done
+	fi
+fi
+
+dkms remove -m %{module_name} -v %{version} -q --all --rpm_safe_upgrade || :
+
+for _entry in ${_downgrade_reinstall}; do
+	_lv=$(echo "${_entry}" | cut -d'|' -f1)
+	_lk=$(echo "${_entry}" | cut -d'|' -f2)
+	_la=$(echo "${_entry}" | cut -d'|' -f3)
+	dkms install -m %{name} -v "${_lv}" -k "${_lk}" -a "${_la}" -q --force || :
+done
 
 %postun
 
