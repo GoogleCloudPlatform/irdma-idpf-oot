@@ -39,15 +39,175 @@ cmd_initrd() {
 	fi
 }
 
+resolve_in_root() {
+	local root="$1" path="$2" rel comp cur="" next target hops=0
+	if [ -z "$root" ]; then
+		printf '%s\n' "$path"
+		return 0
+	fi
+	root="${root%/}"
+	case "$path" in
+		"$root") rel="" ;;
+		"$root"/*) rel="${path#"$root"}" ;;
+		*) return 1 ;;
+	esac
+	while [ -n "$rel" ]; do
+		rel="${rel#/}"
+		[ -n "$rel" ] || break
+		if [[ "$rel" == */* ]]; then
+			comp="${rel%%/*}"
+			rel="${rel#*/}"
+		else
+			comp="$rel"
+			rel=""
+		fi
+		case "$comp" in
+			""|".") continue ;;
+			"..")
+				cur="${cur%/*}"
+				continue
+				;;
+		esac
+		next="${root}${cur}/${comp}"
+		if [ -L "$next" ]; then
+			hops=$((hops + 1))
+			[ "$hops" -le 16 ] || return 1
+			target=$(readlink "$next") || return 1
+			case "$target" in
+				/*)
+					cur=""
+					rel="${target}${rel:+/$rel}"
+					;;
+				*)
+					rel="${target}${rel:+/$rel}"
+					;;
+			esac
+		else
+			cur="${cur}/${comp}"
+		fi
+	done
+	printf '%s\n' "${root}${cur}"
+}
+
+normalize_sysroot_path() {
+	local p="$1" sr="${SYSROOT:-}"
+	[ -n "${SYSROOT_ABS:-}" ] || { printf '%s\n' "$p"; return 0; }
+	while [[ "$sr" == */ ]]; do sr="${sr%/}"; done
+	if [ -n "$sr" ] && [[ "$p" == "${sr}/"* ]]; then
+		p="${SYSROOT_ABS}/${p#"${sr}/"}"
+	elif [ -n "$sr" ] && [ "$p" = "$sr" ]; then
+		p="${SYSROOT_ABS}"
+	fi
+	printf '%s\n' "$p"
+}
+
+has_oot_module() {
+	local mod="$1" cand resolved
+	[ -n "$MODDIR" ] && [ -d "$MODDIR" ] || return 1
+	# Avoid process substitution so /proc-less chroots without /dev/fd work.
+	if [ -z "${SYSROOT_ABS:-}" ]; then
+		[ -n "$(find -H "$MODDIR" \
+			\( -path "$MODDIR/kernel" -o -path "$MODDIR/build" -o -path "$MODDIR/source" \) -prune \
+			-o \( -type f -o -type l \) \
+			\( -name "${mod}.ko" -o -name "${mod}.ko.gz" -o -name "${mod}.ko.xz" -o -name "${mod}.ko.zst" \) \
+			-exec test -f {} \; -print -quit 2>/dev/null)" ]
+		return $?
+	fi
+	while IFS= read -r cand; do
+		[ -n "$cand" ] || continue
+		if [ -L "$cand" ]; then
+			resolved=$(resolve_in_root "${SYSROOT_ABS}" "$cand") || continue
+			[ -f "$resolved" ] && return 0
+		elif [ -f "$cand" ]; then
+			return 0
+		fi
+	done <<< "$(find -H "$MODDIR" \
+		\( -path "$MODDIR/kernel" -o -path "$MODDIR/build" -o -path "$MODDIR/source" \) -prune \
+		-o \( -type f -o -type l \) \
+		\( -name "${mod}.ko" -o -name "${mod}.ko.gz" -o -name "${mod}.ko.xz" -o -name "${mod}.ko.zst" \) \
+		-print 2>/dev/null)"
+	return 1
+}
+
+find_canonical_ofa_kernel() {
+	local root="$1"
+	local arch="$2"
+	local arch_list a klink
+	local cand ver_dir pkg_dir pkg_name ver_name link_target expected_dir active=""
+	case "${arch}" in
+		aarch64) arch_list="aarch64 arm64" ;;
+		x86_64)  arch_list="x86_64 amd64" ;;
+		*)       arch_list="${arch}" ;;
+	esac
+	for cand in "${root}"/var/lib/dkms/doca-ofed-*-dkms/*/ofa_kernel/"${BUILD_KERNEL}"; do
+		[ -d "${cand}/include" ] && [ -f "${cand}/Module.symvers" ] || continue
+		ver_dir="${cand%/ofa_kernel/*}"
+		pkg_dir="${ver_dir%/*}"
+		pkg_name="${pkg_dir##*/}"
+		ver_name="${ver_dir##*/}"
+		case "${pkg_name}" in
+			*-nvme-dkms) continue ;;
+		esac
+		# Require DKMS's active symlink so failed or uninstalled builds
+		# (whose ofa_kernel export survives dkms remove) are skipped.
+		for a in ${arch_list}; do
+			klink="kernel-${BUILD_KERNEL}-${a}"
+			[ -L "${pkg_dir}/${klink}" ] || continue
+			link_target=$(resolve_in_root "${root}" "${pkg_dir}/${klink}") || continue
+			expected_dir=$(resolve_in_root "${root}" "${ver_dir}/${BUILD_KERNEL}/${a}") || continue
+			if [ -e "${link_target}" ] && [ -e "${expected_dir}" ] && \
+			   [ "$(readlink -f "${link_target}")" = "$(readlink -f "${expected_dir}")" ]; then
+				active="${active}${pkg_name}"$'\t'"${ver_name}"$'\t'"${cand}"$'\n'
+				break
+			fi
+		done
+	done
+	if [ -n "${active}" ]; then
+		printf '%s' "${active}" | sort -V -t$'\t' -k1,1 -k2,2 | tail -n 1 | cut -f3-
+	fi
+}
+
 check_mlnx_compat() {
-	if grep -q "mlx_backport" /proc/kallsyms; then
+	local root="${SYSROOT_ABS}"
+	local arch arch_label per_kver canon_ofa def_ofa ofed_cand
+	arch=$(uname -m)
+	case "${arch}" in
+		aarch64) arch_label="aarch64|arm64" ;;
+		x86_64)  arch_label="x86_64|amd64" ;;
+		*)       arch_label="${arch}" ;;
+	esac
+	# Require both mlx_compat and ib_core out of tree for pre-reboot detection
+	# so Ethernet-only mlnx-en installs without DOCA ib_core stay on inbox ABI.
+	if grep -q "mlx_backport" /proc/kallsyms 2>/dev/null; then
 		USE_OFED=1
 		USE_MLNX_COMPAT=1
+		MLNX_COMPAT_REASON="mlx_backport in /proc/kallsyms"
+	elif has_oot_module mlx_compat && has_oot_module ib_core; then
+		USE_OFED=1
+		USE_MLNX_COMPAT=1
+		MLNX_COMPAT_REASON="out-of-tree mlx_compat and ib_core in ${MODDIR}"
 	fi
-	if [ -e /usr/src/ofa_kernel/$(uname -m)/$(uname -r) ]; then
-		MLNX_SRC_PREFIX="/usr/src/ofa_kernel/$(uname -m)/$(uname -r)"
-	elif [ -e /usr/src/ofa_kernel/default ]; then
-		MLNX_SRC_PREFIX="/usr/src/ofa_kernel/default"
+	per_kver=$(resolve_in_root "${root}" "${root}/usr/src/ofa_kernel/${arch}/${BUILD_KERNEL}") || per_kver=""
+	def_ofa=$(resolve_in_root "${root}" "${root}/usr/src/ofa_kernel/default") || def_ofa=""
+	MLNX_SEARCHED_PATHS=(
+		"${root}/usr/src/ofa_kernel/${arch}/${BUILD_KERNEL}"
+		"${root}/var/lib/dkms/doca-ofed-*-dkms/*/ofa_kernel/${BUILD_KERNEL} (active kernel-${BUILD_KERNEL}-${arch_label})"
+		"${root}/usr/src/ofa_kernel/default"
+	)
+	if [ -n "$OFED_OPENIB_PATH" ]; then
+		ofed_cand=$(normalize_sysroot_path "$OFED_OPENIB_PATH")
+		if [ -n "${root}" ] && [[ "$ofed_cand" == "${root}" || "$ofed_cand" == "${root}/"* ]]; then
+			MLNX_SRC_PREFIX=$(resolve_in_root "${root}" "$ofed_cand") || MLNX_SRC_PREFIX=""
+			[ -n "$MLNX_SRC_PREFIX" ] && OFED_OPENIB_PATH="$MLNX_SRC_PREFIX"
+		else
+			MLNX_SRC_PREFIX="$OFED_OPENIB_PATH"
+		fi
+	elif [ -n "$per_kver" ] && [ -e "$per_kver" ]; then
+		MLNX_SRC_PREFIX="$per_kver"
+	elif canon_ofa=$(find_canonical_ofa_kernel "${root}" "${arch}") && [ -n "$canon_ofa" ]; then
+		MLNX_SRC_PREFIX="$canon_ofa"
+	else
+		MLNX_SRC_PREFIX="$def_ofa"
 	fi
 	echo "DOCA-OFED compatibiltiy needed: ${USE_MLNX_COMPAT}"
 	if [ "$USE_MLNX_COMPAT" == "1" ]; then
@@ -79,8 +239,6 @@ done
 
 MLNX_SRC_PREFIX="/usr/src/ofa_kernel/default"
 
-
-check_mlnx_compat
 # Use KSRC if defined.
 if [ -z "$KSRC" ]; then
 
@@ -145,10 +303,21 @@ else
 fi
 
 if [ -n "$SYSROOT" ]; then
-	MODDIR=$SYSROOT/lib/modules/$BUILD_KERNEL
+	if [ ! -d "$SYSROOT" ] || ! SYSROOT_ABS=$(cd -P -- "$SYSROOT" 2>/dev/null && pwd -P); then
+		echo "Invalid SYSROOT: $SYSROOT"
+		exit 1
+	fi
+	SYSROOT_ABS="${SYSROOT_ABS%/}"
+else
+	SYSROOT_ABS=""
+fi
+if [ -n "$SYSROOT_ABS" ]; then
+	MODDIR=$(resolve_in_root "${SYSROOT_ABS}" "${SYSROOT_ABS}/lib/modules/$BUILD_KERNEL") || MODDIR=""
 else
 	MODDIR=/lib/modules/$BUILD_KERNEL
 fi
+
+check_mlnx_compat
 
 echo "BUILD_KERNEL: $BUILD_KERNEL"
 echo "MODDIR: $MODDIR"
@@ -198,6 +367,16 @@ fi
 
 # If using doca-ofed, we want to look in the ofa-kernel folder first
 if [ "$USE_MLNX_COMPAT" == "1" ]; then
+	if [ -z "${MLNX_SRC_PREFIX}" ] || [ ! -e "${MLNX_SRC_PREFIX}" ]; then
+		echo "Please install OFED development package (triggered by ${MLNX_COMPAT_REASON})"
+		if [ -n "$OFED_OPENIB_PATH" ]; then
+			echo "Missing OFED_OPENIB_PATH: ${MLNX_SRC_PREFIX:-$OFED_OPENIB_PATH}"
+		else
+			echo "Searched (set OFED_OPENIB_PATH to override):"
+			printf '  %s\n' "${MLNX_SEARCHED_PATHS[@]}"
+		fi
+		print_usage
+	fi
 	export KSRC_ADDTL="${MLNX_SRC_PREFIX}"
 	echo "KSRC_ADDTL: $KSRC_ADDTL"
 fi
@@ -236,17 +415,17 @@ if [ $CHECK -eq 1 ]; then
 	fi
 fi
 
-if [ -e "$MODDIR/extern-symvers/intel_auxiliary.symvers" -a \
-     -e "$MODDIR/extern-symvers/auxiliary.symvers" ]; then
+if [ -n "$MODDIR" ] && [ -e "$MODDIR/extern-symvers/intel_auxiliary.symvers" ] && \
+   [ -e "$MODDIR/extern-symvers/auxiliary.symvers" ]; then
 	echo "WARNING: Two incompatible auxiliary bus drivers installed"
 	echo "The irdma driver may not load or may not operate properly"
 	ls $MODDIR/extern-symvers/*
 fi
 
-if [ -e "$MODDIR/extern-symvers/intel_auxiliary.symvers" ]; then
+if [ -n "$MODDIR" ] && [ -e "$MODDIR/extern-symvers/intel_auxiliary.symvers" ]; then
 	KBUILD_EXTRA_SYMBOLS="$MODDIR/extern-symvers/intel_auxiliary.symvers"
 	export KBUILD_EXTRA_SYMBOLS
-elif [ -e "$MODDIR/extern-symvers/auxiliary.symvers" ]; then
+elif [ -n "$MODDIR" ] && [ -e "$MODDIR/extern-symvers/auxiliary.symvers" ]; then
 	KBUILD_EXTRA_SYMBOLS="$MODDIR/extern-symvers/auxiliary.symvers"
 	export KBUILD_EXTRA_SYMBOLS
 fi
@@ -280,14 +459,46 @@ if [ "$USE_OFED" == "1" ]; then
 			if [ -z "$DRV_VER" ] && [ -f "$OFED_OPENIB_PATH/configure.mk.kernel" ]; then
 				DRV_VER=$(sed -nE 's/^CONFIG_MLNX_DRIVER_VERSION=(.+)/\1/p' "$OFED_OPENIB_PATH/configure.mk.kernel" | tail -n 1)
 			fi
-			if [[ "$DRV_VER" =~ ^([0-9]{2})([0-9]{2})\. ]]; then
+			if [ -z "$DRV_VER" ]; then
+				# Canonical doca-ofed-*-dkms exports ofa_kernel/<kver> without
+				# ofed_info or CONFIG_MLNX_DRIVER_VERSION; read mlnx-ofed-kernel's
+				# debian/changelog (same source DOCA 3.5+ configure uses).
+				ofa_cand=$(normalize_sysroot_path "$OFED_OPENIB_PATH")
+				if [ -n "$SYSROOT_ABS" ] && [[ "$ofa_cand" == "${SYSROOT_ABS}" || "$ofa_cand" == "${SYSROOT_ABS}/"* ]]; then
+					ofa_real=$(resolve_in_root "$SYSROOT_ABS" "$ofa_cand") || ofa_real=""
+				else
+					ofa_real=$(readlink -f "$OFED_OPENIB_PATH")
+				fi
+				changelog=""
+				if [ -n "$ofa_real" ] && [ -f "$ofa_real/debian/changelog" ]; then
+					changelog="$ofa_real/debian/changelog"
+				elif [ -n "$ofa_real" ] && [ "$(basename "$(dirname "$ofa_real")")" = "ofa_kernel" ]; then
+					dkms_src="$(dirname "$(dirname "$ofa_real")")/source"
+					if [ -n "$SYSROOT_ABS" ] && [[ "$ofa_real" == "${SYSROOT_ABS}/"* ]]; then
+						dkms_src=$(resolve_in_root "$SYSROOT_ABS" "$dkms_src") || dkms_src=""
+					fi
+					if [ -n "$dkms_src" ] && [ -f "$dkms_src/dkms.conf" ] && \
+					   [ -f "$dkms_src/mlnx-ofed-kernel/debian/changelog" ]; then
+						changelog="$dkms_src/mlnx-ofed-kernel/debian/changelog"
+					fi
+				fi
+				if [ -n "$changelog" ]; then
+					deb_ver=$(sed -nE '1s/^mlnx-ofed-kernel[[:space:]]+\(([^)]+)\).*/\1/p' "$changelog")
+					deb_ver="${deb_ver#*:}"
+					deb_ver="${deb_ver%%-*}"
+					if [ -n "$deb_ver" ] && [ "$deb_ver" != "@VERSION@" ]; then
+						DRV_VER="$deb_ver"
+					fi
+				fi
+			fi
+			if [[ "$DRV_VER" =~ ^([0-9]{2})([0-9]{2})(\.|$) ]]; then
 				RAW_VER="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}"
-			elif [[ "$DRV_VER" =~ ^([0-9]+\.[0-9]+)\. ]]; then
+			elif [[ "$DRV_VER" =~ ^([0-9]+\.[0-9]+)(\.|$) ]]; then
 				RAW_VER="${BASH_REMATCH[1]}"
 			fi
 		fi
 		if [[ ! "$RAW_VER" =~ ^[0-9]+\.[0-9]+$ ]]; then
-			echo "Failed to determine OFED version (ofed_info unavailable and CONFIG_MLNX_DRIVER_VERSION '${DRV_VER}' unrecognized in $OFED_OPENIB_PATH)"
+			echo "Failed to determine OFED version (ofed_info unavailable; CONFIG_MLNX_DRIVER_VERSION and debian/changelog '${DRV_VER}' unrecognized in $OFED_OPENIB_PATH)"
 			exit 1
 		fi
 		IFS='.' read -r V1 V2 <<< "$RAW_VER"

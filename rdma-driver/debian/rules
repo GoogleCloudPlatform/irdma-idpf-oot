@@ -11,9 +11,13 @@ override_dh_auto_install:
 	mkdir -p debian/irdma-dkms/usr/src/irdma-2.9.0
 	rsync -av --exclude 'debian' --exclude '80-gce-sriov-backup.rules' ./ debian/irdma-dkms/usr/src/irdma-2.9.0/
 	
-	# Setup depmod.d override
+	# Setup depmod.d override (DKMS installs into updates/dkms on Debian/Ubuntu)
 	mkdir -p debian/irdma-dkms/etc/depmod.d/
-	echo "override irdma * weak-updates" >> debian/irdma-dkms/etc/depmod.d/irdma.conf
+	echo "override irdma * updates/dkms" > debian/irdma-dkms/etc/depmod.d/irdma.conf
+
+	# Override DOCA-OFED's dummy irdma.ko (MODULE_VERSION 5.7) during DKMS install
+	mkdir -p debian/irdma-dkms/usr/share/dkms/modules_to_force_install/
+	echo "irdma" > debian/irdma-dkms/usr/share/dkms/modules_to_force_install/irdma.force
 
 override_dh_installudev:
 	dh_installudev
