@@ -170,7 +170,7 @@ Options:
                              or when CONFIG_IDPF=y is detected.
   --doca-compat              Coexistence mode for DOCA-OFED VMs: preserve DOCA
                              libibverbs and install ibverbs-providers-irdma-doca
-                             (auto-detected via libibverbs version or DOCA pkgs).
+                             (auto-detected via installed DOCA libibverbs).
   --no-doca-compat           Disable DOCA coexistence mode.
   --driver-version <ver>     Pin idpf/irdma kernel driver version (exact or
                              prefix, e.g. 2.10.0-1).
@@ -438,6 +438,16 @@ is_doca_libibverbs_version() {
   [[ "${major}" =~ ^[0-9]+$ ]] && (( major >= 1000 ))
 }
 
+has_installed_doca_packages() {
+  if [[ "${PKG_MANAGER}" == "apt" ]]; then
+    dpkg-query -W -f='${Status} ${Package}\n' 2>/dev/null | \
+      awk '$1 == "install" && $3 == "installed" && tolower($4) ~ /(doca|mlnx-ofed)/ {found=1} END {exit !found}'
+  else
+    rpm -qa 2>/dev/null | \
+      awk 'tolower($0) ~ /(doca|mlnx-ofa)/ {found=1} END {exit !found}'
+  fi
+}
+
 detect_doca_environment() {
   local ibv_ver=""
   ibv_ver=$(query_installed_libibverbs_version)
@@ -445,14 +455,16 @@ detect_doca_environment() {
     log_info "Detected DOCA libibverbs version (${ibv_ver}); enabling --doca-compat coexistence mode."
     return 0
   fi
-  if [[ "${PKG_MANAGER}" == "apt" ]]; then
-    if dpkg-query -W -f='${Status} ${Package}\n' 2>/dev/null | awk '$1 == "install" && $3 == "installed" && tolower($4) ~ /(doca|mlnx-ofed)/ {found=1} END {exit !found}'; then
-      log_info "Detected existing DOCA/MLNX-OFED packages; enabling --doca-compat coexistence mode."
-      return 0
+  # Kernel-only DOCA packages (for example, Canonical doca-ofed-*-dkms) pair
+  # with upstream-versioned distro libibverbs (such as 64.0-*) rather than
+  # NVIDIA DOCA userspace (2601+). Only enable --doca-compat automatically when
+  # DOCA userspace libibverbs is actually installed.
+  if has_installed_doca_packages; then
+    if [[ -n "${ibv_ver}" ]]; then
+      log_info "Detected DOCA/MLNX-OFED packages with non-DOCA libibverbs (${ibv_ver}); using standard rdma-core userspace mode (pass --doca-compat to override)."
+    else
+      log_info "Detected DOCA/MLNX-OFED packages without DOCA libibverbs installed; using standard rdma-core userspace mode (pass --doca-compat to override)."
     fi
-  elif rpm -qa 2>/dev/null | awk 'tolower($0) ~ /(doca|mlnx-ofa)/ {found=1} END {exit !found}'; then
-    log_info "Detected existing DOCA/MLNX-OFED packages; enabling --doca-compat coexistence mode."
-    return 0
   fi
   return 1
 }
